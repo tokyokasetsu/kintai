@@ -4672,7 +4672,7 @@
 
     // 強制リセット（バージョン管理）
     const DATA_VERSION = 'v6_firebase';
-    const APP_VERSION = 'v3.3.7';   // 【v3.3.7】2026-12-31 受信方式をXHRに固定・読めない時のREST読み直し・認証待ち ／ 【v3.3.6】2026-12-29 全数点検の修正（保存中の打刻の取りこぼし防止・打刻以外の項目の3者比較・2027年の祝日・更新の再読み込みループ防止・自動バックアップ1日1件 ほか）     // 【v3.3.5】古い月の打刻を月別の保管ドキュメント（kintaiData/arc_YYYY-MM）へ移して1MB上限を回避（削除はしない・画面・CSV・給与からは今まで通り見える）
+    const APP_VERSION = 'v3.3.8';   // 【v3.3.8】2026-12-31 全端末への切り替えを自動に（確認をなくした） ／ 【v3.3.7】2026-12-31 受信方式をXHRに固定・読めない時のREST読み直し・認証待ち ／ 【v3.3.6】2026-12-29 全数点検の修正（保存中の打刻の取りこぼし防止・打刻以外の項目の3者比較・2027年の祝日・更新の再読み込みループ防止・自動バックアップ1日1件 ほか）     // 【v3.3.5】古い月の打刻を月別の保管ドキュメント（kintaiData/arc_YYYY-MM）へ移して1MB上限を回避（削除はしない・画面・CSV・給与からは今まで通り見える）
     const APP_UPDATE_DATE = '2026/12/31';
     if (localStorage.getItem('kintai_version') !== DATA_VERSION) {
       localStorage.setItem('kintai_version', DATA_VERSION);
@@ -4708,18 +4708,24 @@
         document.body.appendChild(d);
       } catch (_) {}
     }
-    // この画面の版が配信設定より新しい時、管理者に配信設定の更新を1回たずねる（Firebaseコンソールで current を書き換える手間をなくす）
+    // 【v3.3.8】この画面の版が配信設定より新しい時は、確認なしで配信設定を更新する（他の端末は次に開いた時に新しい版になる）
+    //   旧: 管理者のログイン時に確認を出していた（確認が出ない時はFirebaseコンソールでの手作業になった）
     async function offerPublishVersion() {
       if (!VerInfo.ahead || VerInfo.asked || !db) return;
       if (window.location.protocol !== 'https:') return;   // 手元のファイルから開いた時は配信しない
       VerInfo.asked = true;
-      if (!confirm('この画面は新しい版 ' + APP_VERSION + ' です。\n全端末への配信設定は ' + VerInfo.ahead + ' のままです。\n\n全端末を ' + APP_VERSION + ' に切り替えますか？\n（OK を押すと、他の端末は次に開いた時に新しい版になります）')) return;
       try {
-        await db.collection('appConfig').doc('version').set({ current: APP_VERSION, updatedAt: new Date().toISOString() }, { merge: true });
+        await ensureAuth(10000);
+        const ref = db.collection('appConfig').doc('version');
+        const now = await fsGetDoc(ref);
+        const cur = now.exists ? now.data().current : null;
+        if (cur && cmpVersion(APP_VERSION, cur) !== 1) { VerInfo.ahead = null; VerInfo.server = cur; return; }   // 他の端末が先に更新した
+        await ref.set({ current: APP_VERSION, updatedAt: new Date().toISOString() }, { merge: true });
         VerInfo.ahead = null; VerInfo.server = APP_VERSION;
-        alert('配信設定を ' + APP_VERSION + ' に更新しました。');
+        console.log('[バージョン] 配信設定を ' + APP_VERSION + ' に更新しました');
       } catch (e) {
-        alert('配信設定を更新できませんでした（' + ((e && (e.code || e.message)) || '') + '）。\n\nFirebaseコンソール → Firestore → appConfig → version の current を「' + APP_VERSION + '」に書き換えてください。');
+        VerInfo.asked = false;   // 次の機会（ログイン時）にもう一度
+        console.warn('[バージョン] 配信設定を更新できませんでした:', e && (e.code || e.message));
       }
     }
     (async function checkLatestVersion() {
@@ -4765,7 +4771,7 @@
             if (document.body) showStaleBanner(latestVersion); else window.addEventListener('DOMContentLoaded', function() { showStaleBanner(latestVersion); });
           } else {
             try { sessionStorage.removeItem('kintai_ver_reload'); } catch (_) {}
-            if (rel === 1) VerInfo.ahead = latestVersion;
+            if (rel === 1) { VerInfo.ahead = latestVersion; offerPublishVersion(); }
           }
         }
         
@@ -7870,8 +7876,8 @@
               if (emp) {
                 App.currentUser = emp;
                 loginError.classList.remove('show');
-                // 【v3.3.6】この画面の版が配信設定より新しければ、管理者に全端末への配信をたずねる
-                if (emp.role === 'admin') setTimeout(function() { try { offerPublishVersion(); } catch (_) {} }, 2500);
+                // 【v3.3.8】起動時に配信設定を更新できていなければ、ここでもう一度（確認は出さない）
+                setTimeout(function() { try { offerPublishVersion(); } catch (_) {} }, 2500);
                 // 【v3.3.6】1MB上限の警告（管理者・副管理者には80%から）
                 setTimeout(function() { try { FirebaseSync._sizeWarn(); } catch (_) {} }, 3000);
                 
