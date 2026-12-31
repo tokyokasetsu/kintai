@@ -3359,11 +3359,62 @@
       } else {
         firebase.initializeApp(firebaseConfig);
         db = firebase.firestore();
+        // 【v3.3.7】受信方式をXHRに固定（fetch方式は大きいデータの受信に失敗し、起動時に読めなかった）
+        try { db.settings({ useFetchStreams: false, merge: true }); } catch (e) { console.warn('[Firebase v3.3.7] settings:', e && e.message); }
         console.log('[Firebase v3] 初期化完了');
       }
     } catch (e) {
       console.error('[Firebase v3] Firebase初期化失敗:', e);
       db = null;
+    }
+
+    // 【v3.3.7】SDKで読めなかった時の読み直し（REST）。値はSDKと同じ形に直す。扱えない型があれば使わない
+    const FsRest = {
+      conv: function(v) {
+        if (v == null || typeof v !== 'object') throw new Error('rest: bad value');
+        if ('stringValue' in v) return v.stringValue;
+        if ('integerValue' in v) return Number(v.integerValue);
+        if ('doubleValue' in v) return Number(v.doubleValue);
+        if ('booleanValue' in v) return v.booleanValue;
+        if ('nullValue' in v) return null;
+        if ('mapValue' in v) return FsRest.map(v.mapValue.fields);
+        if ('arrayValue' in v) return (v.arrayValue.values || []).map(FsRest.conv);
+        throw new Error('rest: unsupported type');
+      },
+      map: function(fields) { const o = {}; Object.keys(fields || {}).forEach(function(k) { o[k] = FsRest.conv(fields[k]); }); return o; },
+      get: async function(path) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new Error('rest: offline');
+        const headers = {};
+        try { const u = firebase.auth && firebase.auth().currentUser; if (u) headers.Authorization = 'Bearer ' + await u.getIdToken(); } catch (_) {}
+        const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const timer = ctl ? setTimeout(function() { ctl.abort(); }, 12000) : null;
+        try {
+          const res = await fetch('https://firestore.googleapis.com/v1/projects/' + firebaseConfig.projectId + '/databases/(default)/documents/' + path, { headers: headers, signal: ctl ? ctl.signal : undefined, cache: 'no-store' });
+          if (res.status === 404) return { exists: false, data: function() { return undefined; }, metadata: { fromCache: false } };
+          if (!res.ok) throw new Error('rest: http ' + res.status);
+          const obj = FsRest.map((await res.json()).fields);
+          return { exists: true, data: function() { return obj; }, metadata: { fromCache: false } };
+        } finally { if (timer) clearTimeout(timer); }
+      }
+    };
+    // 【v3.3.7】1件読む。SDKで読めない・手元の控えしか返らない時はRESTで読み直す。認証が間に合っていない時は認証を待ってもう一度
+    async function fsGetDoc(ref) {
+      let snap = null, err = null;
+      try { snap = await ref.get(); } catch (e) { err = e; }
+      if (!snap && err && err.code === 'permission-denied') {
+        try {
+          if (firebase.auth && !firebase.auth().currentUser) { await ensureAuth(10000); snap = await ref.get(); err = null; }
+        } catch (e) { err = e; }
+      }
+      if (snap && !(snap.metadata && snap.metadata.fromCache)) return snap;
+      try {
+        const r = await FsRest.get(ref.path);
+        console.warn('[Firebase v3.3.7] SDKで読めなかったためRESTで読み直しました: ' + ref.path);
+        return r;
+      } catch (e2) {
+        if (snap) return snap;
+        throw err || e2;
+      }
     }
 
     // データ管理
@@ -3420,13 +3471,13 @@
       // 保管した月の一覧は main とは別の索引ドキュメントにも持つ（旧版 v3.3.4 の端末が main を丸ごと書き直すと main 側の一覧が消えるため）
       idxRef: function() { return db.collection('kintaiData').doc('arcIndex'); },
       months: [],
-      readIndex: async function() { try { const sn = await this.idxRef().get(); return (sn.exists && Array.isArray(sn.data().months)) ? sn.data().months : []; } catch (e) { return []; } },
+      readIndex: async function() { try { const sn = await fsGetDoc(this.idxRef()); return (sn.exists && Array.isArray(sn.data().months)) ? sn.data().months : []; } catch (e) { return []; } },
       // 保管ドキュメントを読む。【v3.3.6】月ごとに順番→まとめて同時に読む（起動が速い）。失敗した月は failed に残す
       load: async function(months, tombSet) {
         const self = this, out = [], failed = [];
         await Promise.all((months || []).map(async function(m) {
           try {
-            const snap = await self.ref(m).get();
+            const snap = await fsGetDoc(self.ref(m));
             const recs = snap.exists && Array.isArray(snap.data().records) ? snap.data().records : [];
             const mp = new Map();
             // 画面側（App.records）と同じオブジェクトを共有すると、修正した時に「保管と同じ」に見えて書き込まれないので複製を持つ
@@ -3450,7 +3501,7 @@
           let changed = false;
           await Promise.all(months.map(async function(m) {
             try {
-              const snap = await self.ref(m).get();
+              const snap = await fsGetDoc(self.ref(m));
               const recs = snap.exists && Array.isArray(snap.data().records) ? snap.data().records : [];
               const mp = new Map();
               recs.forEach(function(r) { if (r && r.id) mp.set(r.id, JSON.parse(JSON.stringify(r))); });
@@ -3752,7 +3803,7 @@
       loadFromFirebase: async function(collection) {
         if (!db) { console.warn('[Firebase v3] DB未接続、loadFromFirebase スキップ'); return null; }
         try {
-          const doc = await db.collection(collection).doc('main').get();
+          const doc = await fsGetDoc(db.collection(collection).doc('main'));
           if (doc.exists) {
             console.log('[Firebase] 読み込み成功:', collection);
             return doc.data();
@@ -3911,6 +3962,8 @@
           return true;  // 成功扱い（LocalStorageに保存済み）
         }
 
+        // 【v3.3.7】認証が間に合っていない時は待つ（保管先はログインなしの接続を断る設定のため）
+        try { if (firebase.auth && !firebase.auth().currentUser) await ensureAuth(8000); } catch (_) {}
         try {
           const docRef = db.collection('kintaiData').doc('main');
           let done = null;
@@ -4619,8 +4672,8 @@
 
     // 強制リセット（バージョン管理）
     const DATA_VERSION = 'v6_firebase';
-    const APP_VERSION = 'v3.3.6';   // 【v3.3.6】2026-12-29 全数点検の修正（保存中の打刻の取りこぼし防止・打刻以外の項目の3者比較・2027年の祝日・更新の再読み込みループ防止・自動バックアップ1日1件 ほか）     // 【v3.3.5】古い月の打刻を月別の保管ドキュメント（kintaiData/arc_YYYY-MM）へ移して1MB上限を回避（削除はしない・画面・CSV・給与からは今まで通り見える）
-    const APP_UPDATE_DATE = '2026/12/30';
+    const APP_VERSION = 'v3.3.7';   // 【v3.3.7】2026-12-31 受信方式をXHRに固定・読めない時のREST読み直し・認証待ち ／ 【v3.3.6】2026-12-29 全数点検の修正（保存中の打刻の取りこぼし防止・打刻以外の項目の3者比較・2027年の祝日・更新の再読み込みループ防止・自動バックアップ1日1件 ほか）     // 【v3.3.5】古い月の打刻を月別の保管ドキュメント（kintaiData/arc_YYYY-MM）へ移して1MB上限を回避（削除はしない・画面・CSV・給与からは今まで通り見える）
+    const APP_UPDATE_DATE = '2026/12/31';
     if (localStorage.getItem('kintai_version') !== DATA_VERSION) {
       localStorage.setItem('kintai_version', DATA_VERSION);
     }
@@ -4676,7 +4729,7 @@
           console.log('[バージョンチェック] Firebase未接続のためスキップ');
           return;
         }
-        const versionDoc = await db.collection('appConfig').doc('version').get();
+        const versionDoc = await fsGetDoc(db.collection('appConfig').doc('version'));
         
         if (versionDoc.exists) {
           const latestVersion = versionDoc.data().current;
