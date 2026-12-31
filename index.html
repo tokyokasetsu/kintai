@@ -3261,8 +3261,60 @@
       '2026-09-23': '秋分の日',
       '2026-10-12': 'スポーツの日',
       '2026-11-03': '文化の日',
-      '2026-11-23': '勤労感謝の日'
+      '2026-11-23': '勤労感謝の日',
+      // 【v3.3.6】2027年（内閣府「国民の祝日」）
+      '2027-01-01': '元日',
+      '2027-01-11': '成人の日',
+      '2027-02-11': '建国記念の日',
+      '2027-02-23': '天皇誕生日',
+      '2027-03-21': '春分の日',
+      '2027-03-22': '振替休日',
+      '2027-04-29': '昭和の日',
+      '2027-05-03': '憲法記念日',
+      '2027-05-04': 'みどりの日',
+      '2027-05-05': 'こどもの日',
+      '2027-07-19': '海の日',
+      '2027-08-11': '山の日',
+      '2027-09-20': '敬老の日',
+      '2027-09-23': '秋分の日',
+      '2027-10-11': 'スポーツの日',
+      '2027-11-03': '文化の日',
+      '2027-11-23': '勤労感謝の日'
     };
+    // 【v3.3.6】上の表に無い年（2028年以降）は、祝日法の決まりから計算する（旧: 表が切れた年は祝日が1日も出なかった）。
+    //   春分・秋分は天文計算の近似式（正式な日は前年2月の官報で決まる。ずれた年は表に足す）
+    const HOLIDAY_TABLE_YEARS = {};
+    Object.keys(HOLIDAYS).forEach(function(k) { HOLIDAY_TABLE_YEARS[k.slice(0, 4)] = true; });
+    const _holidayCalcCache = {};
+    function calcHolidays(y) {
+      if (_holidayCalcCache[y]) return _holidayCalcCache[y];
+      const p2 = function(n) { return String(n).padStart(2, '0'); };
+      const key = function(m, d) { return y + '-' + p2(m) + '-' + p2(d); };
+      const nthMon = function(m, n) { const first = new Date(Date.UTC(y, m - 1, 1)).getUTCDay(); return 1 + ((8 - first) % 7) + (n - 1) * 7; };
+      const shun = Math.floor(20.8431 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+      const shu = Math.floor(23.2488 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+      const base = {};
+      base[key(1, 1)] = '元日'; base[key(1, nthMon(1, 2))] = '成人の日'; base[key(2, 11)] = '建国記念の日'; base[key(2, 23)] = '天皇誕生日';
+      base[key(3, shun)] = '春分の日'; base[key(4, 29)] = '昭和の日'; base[key(5, 3)] = '憲法記念日'; base[key(5, 4)] = 'みどりの日'; base[key(5, 5)] = 'こどもの日';
+      base[key(7, nthMon(7, 3))] = '海の日'; base[key(8, 11)] = '山の日'; base[key(9, nthMon(9, 3))] = '敬老の日'; base[key(9, shu)] = '秋分の日';
+      base[key(10, nthMon(10, 2))] = 'スポーツの日'; base[key(11, 3)] = '文化の日'; base[key(11, 23)] = '勤労感謝の日';
+      const H = Object.assign({}, base);
+      const next = function(k, n) { const d = new Date(k + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+      // 振替休日: 祝日が日曜なら、その後の最初の「祝日でない日」
+      Object.keys(base).sort().forEach(function(k) {
+        if (new Date(k + 'T00:00:00Z').getUTCDay() !== 0) return;
+        let n = next(k, 1);
+        while (base[n]) n = next(n, 1);
+        H[n] = '振替休日';
+      });
+      // 国民の休日: 前の日と次の日がどちらも祝日の日
+      Object.keys(base).forEach(function(k) {
+        const mid = next(k, 1);
+        if (base[next(k, 2)] && !H[mid]) H[mid] = '国民の休日';
+      });
+      _holidayCalcCache[y] = H;
+      return H;
+    }
 
     // ===========================================================================
     // 【v3.2.0】HTMLエスケープ（格納型XSS対策）
@@ -3327,11 +3379,361 @@
       set: function(key, value) {
         try {
           localStorage.setItem('kintai_' + key, JSON.stringify(value));
-        } catch(e) {}
+        } catch(e) {
+          // 【v3.3.6】端末内の保存領域が一杯の時（打刻が数年分たまると起きる）: 打刻は「直近の月＋月別保管にまだ無い分」だけでも残す。
+          //   旧: 黙って失敗し、端末内の控えが古いままになっていた（古い月はクラウドの月別保管にあるので失われない）
+          if (key === 'records' && Array.isArray(value)) {
+            try { localStorage.setItem('kintai_records', JSON.stringify(Arc.localSubset(value))); } catch (e2) { console.warn('[端末内の保存] 打刻の控えを保存できません:', e2 && e2.message); }
+          }
+        }
       }
     };
 
     // Firebase同期管理
+    // ===========================================================================
+    // 【v3.3.5】月別保管（アーカイブ）
+    //   kintaiData/main は1ドキュメント1MBが上限。打刻は毎月増えるので、
+    //   直近 ARC_KEEP_MONTHS ヶ月（今月を含む）より前の打刻を月別ドキュメント kintaiData/arc_YYYY-MM に移す。
+    //   ・データは削除しない（移すだけ）。画面・CSV・給与アプリからは今まで通り全期間が見える
+    //   ・アプリ内（App.records）は全期間を持ち、保存の時だけ main と月別に振り分ける
+    //   ・保管ドキュメントへの書き込みが権限で拒否された場合は、従来どおり全部 main に保存する
+    // ===========================================================================
+    const ARC_KEEP_MONTHS = 3;
+    const Arc = {
+      disabled: false,
+      noBk: false,    // 【v3.3.6】保管ドキュメントの書き換え前コピー（kintaiBackups/arcbk_…）が権限で書けない時は true
+      cache: {},      // 'YYYY-MM' -> Map(id -> record)（最後に読んだ／書いた保管ドキュメントの中身）
+      failed: [],     // 【v3.3.6】読み込みに失敗した月（画面・CSV・バックアップ出力に出して知らせる）
+      rev: {},        // 【v3.3.6】月ごとの「保管を書き換えた印」（main の arcRev）。この端末が最後に読んだ時点の値
+      _reloading: {},
+      _bkDone: {},    // 【v3.3.6】月ごとに、書き換え前コピーを最後に残した日（同じ月は1日1回）
+      cutoff: function() {
+        const n = new Date(Date.now() + 9 * 3600 * 1000);
+        let y = n.getUTCFullYear(), m = n.getUTCMonth() + 1 - (ARC_KEEP_MONTHS - 1);
+        while (m <= 0) { m += 12; y--; }
+        return y + '-' + String(m).padStart(2, '0') + '-01';
+      },
+      monthOf: function(r) { return (r && typeof r.workDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.workDate)) ? r.workDate.slice(0, 7) : null; },
+      isOld: function(r, cut) { return !!this.monthOf(r) && r.workDate < cut; },
+      ts: function(r) { return new Date(r.updatedAt || r.clockInTime || r.addedAt || 0).getTime() || 0; },
+      ref: function(m) { return db.collection('kintaiData').doc('arc_' + m); },
+      // 保管した月の一覧は main とは別の索引ドキュメントにも持つ（旧版 v3.3.4 の端末が main を丸ごと書き直すと main 側の一覧が消えるため）
+      idxRef: function() { return db.collection('kintaiData').doc('arcIndex'); },
+      months: [],
+      readIndex: async function() { try { const sn = await this.idxRef().get(); return (sn.exists && Array.isArray(sn.data().months)) ? sn.data().months : []; } catch (e) { return []; } },
+      // 保管ドキュメントを読む。【v3.3.6】月ごとに順番→まとめて同時に読む（起動が速い）。失敗した月は failed に残す
+      load: async function(months, tombSet) {
+        const self = this, out = [], failed = [];
+        await Promise.all((months || []).map(async function(m) {
+          try {
+            const snap = await self.ref(m).get();
+            const recs = snap.exists && Array.isArray(snap.data().records) ? snap.data().records : [];
+            const mp = new Map();
+            // 画面側（App.records）と同じオブジェクトを共有すると、修正した時に「保管と同じ」に見えて書き込まれないので複製を持つ
+            recs.forEach(function(r) { if (r && r.id) mp.set(r.id, JSON.parse(JSON.stringify(r))); });
+            self.cache[m] = mp;
+            recs.forEach(function(r) { if (r && r.id && !(tombSet && tombSet.has(r.id))) out.push(r); });
+          } catch (e) { failed.push(m); console.warn('[保管] ' + m + ' の読み込みに失敗:', e && e.message); }
+        }));
+        this.failed = failed.sort();
+        return out;
+      },
+      // 【v3.3.6】他の端末が月別保管を書き換えた（main の arcRev の印が変わった）月だけ読み直して、手元に取り込む。
+      //   旧（v3.3.5）: 保管済みの古い月を他の端末が追加・修正しても、開き直すまで届かなかった
+      checkRev: function(rev) {
+        if (this.disabled || !Sync3.isObj(rev) || !db) return;
+        const self = this;
+        const months = Object.keys(rev).filter(function(m) { return rev[m] !== self.rev[m] && !self._reloading[m]; });
+        if (!months.length) return;
+        months.forEach(function(m) { self._reloading[m] = true; });
+        (async function() {
+          let changed = false;
+          await Promise.all(months.map(async function(m) {
+            try {
+              const snap = await self.ref(m).get();
+              const recs = snap.exists && Array.isArray(snap.data().records) ? snap.data().records : [];
+              const mp = new Map();
+              recs.forEach(function(r) { if (r && r.id) mp.set(r.id, JSON.parse(JSON.stringify(r))); });
+              self.cache[m] = mp;
+              self.rev[m] = rev[m];
+              self.failed = (self.failed || []).filter(function(x) { return x !== m; });
+              if ((self.months || []).indexOf(m) < 0) self.months = (self.months || []).concat(m).sort();
+              // 手元へ取り込む（無いものは足す・保管の方が新しければ入れ替える。削除済みは入れない）
+              const tomb = new Set(Array.isArray(App.deletedRecordIds) ? App.deletedRecordIds : []);
+              const idx = new Map();
+              (App.records || []).forEach(function(r, i) { if (r && r.id) idx.set(r.id, i); });
+              recs.forEach(function(r) {
+                if (!r || !r.id || tomb.has(r.id)) return;
+                const i = idx.get(r.id);
+                if (i === undefined) { App.records.push(r); idx.set(r.id, App.records.length - 1); changed = true; }
+                else if (self.ts(r) > self.ts(App.records[i])) { App.records[i] = r; changed = true; }
+              });
+            } catch (e) { console.warn('[保管] ' + m + ' の読み直しに失敗:', e && e.message); }
+            finally { delete self._reloading[m]; }
+          }));
+          if (changed) {
+            try { Storage.set('records', App.records); } catch (_) {}
+            try {
+              App._recordsSnapshot = {};
+              for (const r of (App.records || [])) { if (r && r.id) App._recordsSnapshot[r.id] = JSON.parse(JSON.stringify(r)); }
+            } catch (_) {}
+            try {
+              if (App.currentView !== 'login' && App.currentView !== 'accessAuth' && App.currentUser) {
+                if (FirebaseSync._userIsEditing()) App._renderPending = true; else Views.render(App.currentView);
+              }
+            } catch (_) {}
+          }
+        })();
+      },
+      // 【v3.3.6】同じ中身か（並び順は問わない）
+      sameRecs: function(a, b) {
+        if (a.length !== b.length) return false;
+        const mb = new Map(); b.forEach(function(r) { if (r && r.id) mb.set(r.id, r); });
+        if (mb.size !== b.length) return false;
+        for (const r of a) { if (!r || !r.id) return false; const x = mb.get(r.id); if (x === undefined) return false; if (x !== r && Sync3.canon(x) !== Sync3.canon(r)) return false; }
+        return true;
+      },
+      // 【v3.3.6】端末内（localStorage）の容量が足りない時に残す分：直近の月＋保管ドキュメントにまだ無い（または保管より新しい）打刻
+      localSubset: function(records) {
+        const cut = this.cutoff(), self = this;
+        return (records || []).filter(function(r) {
+          if (!self.isOld(r, cut)) return true;
+          const c = self.cache[self.monthOf(r)];
+          return !c || !c.has(r.id) || self.ts(r) > self.ts(c.get(r.id));
+        });
+      }
+    };
+
+    // 【v3.3.6】Firestore の1ドキュメントの大きさ（上限 1,048,576 バイト）を Firestore の数え方で求める
+    //   文字列＝UTF-8のバイト数＋1、数値＝8、真偽・null＝1、配列・マップ＝中身の合計（マップは項目名も数える）
+    function fsSize(v) {
+      if (v === null || v === undefined) return 1;
+      const t = typeof v;
+      if (t === 'string') { let n = 0; for (let i = 0; i < v.length; i++) { const c = v.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xD800 && c <= 0xDBFF) { n += 4; i++; } else n += 3; } return n + 1; }
+      if (t === 'number') return 8;
+      if (t === 'boolean') return 1;
+      if (Array.isArray(v)) { let n = 0; for (let i = 0; i < v.length; i++) n += fsSize(v[i]); return n; }
+      if (t === 'object') { let n = 0; for (const k in v) { if (Object.prototype.hasOwnProperty.call(v, k) && v[k] !== undefined) n += fsSize(k) + fsSize(v[k]); } return n; }
+      return 0;
+    }
+    const FS_DOC_LIMIT = 1048576;
+    // kintaiData/main の大きさ（ドキュメント名の分 32＋固定 32 を足す）
+    function fsDocSize(data) { return fsSize(data) + 64; }
+
+    // ===========================================================================
+    // 【v3.3.6】打刻以外の項目（従業員・現場・修正依頼・各種申請・月次確認・日報・収支・お知らせ）の同期
+    //   旧: 保存する端末の手元の内容で丸ごと上書き。手元が古い端末（スリープ明け・圏外明け）が打刻すると、
+    //       他の端末で追加・変更した現場や申請・確認が消えることがあった。
+    //   新: 「前回そろえた時の内容（base）」「手元（local）」「クラウド（remote）」の3つを1件ずつ比べ、
+    //       手元で変えた所だけをクラウドに書き、クラウド側の変更は手元に取り込む。
+    //       同じ1件を両方で変えた時は、手元（今この端末で操作した内容）を優先する。
+    // ===========================================================================
+    const Sync3 = {
+      LIST: ['employees', 'jobSites', 'corrections', 'addressRequests', 'overtimeRequests', 'deletedEmployees'],
+      MAP: ['siteDailyReports', 'siteFinanceData', 'monthlyConfirmations'],
+      ONE: ['announcement'],
+      NOEMPTY: ['employees', 'jobSites'],   // 空で上書きしない（従来からの保護）
+      base: null,        // 前回そろえた時の内容。null＝この端末は一度もそろえていない（クラウドをそのまま採用し、手元の内容では書かない）
+      _resendCount: 0, _resendAt: 0, _resendTimer: null,
+      fields: function() { return this.LIST.concat(this.MAP, this.ONE); },
+      kind: function(f) { return this.LIST.indexOf(f) >= 0 ? 'list' : (this.MAP.indexOf(f) >= 0 ? 'map' : 'one'); },
+      isObj: function(o) { return !!o && typeof o === 'object' && !Array.isArray(o); },
+      // 項目の並び順に左右されない比較用の文字列
+      canon: function(v) {
+        if (v === undefined) return 'u';
+        if (v === null || typeof v !== 'object') { const s = JSON.stringify(v); return s === undefined ? 'u' : s; }
+        if (Array.isArray(v)) return '[' + v.map(Sync3.canon).join(',') + ']';
+        // Firestore の日時型（Timestamp）は、秒・ナノ秒の値で比べる（端末内に保存した控えは普通のオブジェクトになるため）
+        if (typeof v.toMillis === 'function' && typeof v.seconds === 'number') return Sync3.canon({ seconds: v.seconds, nanoseconds: v.nanoseconds });
+        const ks = Object.keys(v).filter(function(k) { return v[k] !== undefined; }).sort();
+        return '{' + ks.map(function(k) { return JSON.stringify(k) + ':' + Sync3.canon(v[k]); }).join(',') + '}';
+      },
+      eq: function(a, b) { return a === b || Sync3.canon(a) === Sync3.canon(b); },
+      // 複製。普通のオブジェクト・配列だけを複製し、Firestore の特別な型（日時・位置など）はそのまま渡す（JSONに通すと型が変わってしまうため）。
+      //   undefined の項目は落とす（Firestore は undefined を書けない）
+      copy: function(v) {
+        if (v === undefined) return undefined;
+        if (v === null || typeof v !== 'object') return v;
+        if (Array.isArray(v)) return v.map(function(x) { return x === undefined ? null : Sync3.copy(x); });
+        const proto = Object.getPrototypeOf(v);
+        if (proto !== Object.prototype && proto !== null) return v;
+        const o = {};
+        Object.keys(v).forEach(function(k) { if (v[k] !== undefined) o[k] = Sync3.copy(v[k]); });
+        return o;
+      },
+      norm: function(f, v) {
+        const k = this.kind(f);
+        if (k === 'list') return Array.isArray(v) ? v : [];
+        if (k === 'map') return this.isObj(v) ? v : {};
+        return v === undefined ? null : v;
+      },
+      idOf: function(it) { return (it && typeof it === 'object' && it.id !== undefined && it.id !== null && it.id !== '') ? String(it.id) : null; },
+      // id で1件ずつ比べられる配列か（全件に id があり、重複が無い）
+      keyed: function(a) {
+        if (!Array.isArray(a)) return false;
+        const seen = {};
+        for (let i = 0; i < a.length; i++) { const k = this.idOf(a[i]); if (k === null || seen[k]) return false; seen[k] = 1; }
+        return true;
+      },
+      mergeList: function(B, L, R) {
+        if (!this.keyed(B) || !this.keyed(L) || !this.keyed(R)) return this.eq(L, B) ? R : L;
+        const self = this, mB = new Map(), mL = new Map(), mR = new Map();
+        B.forEach(function(x) { mB.set(self.idOf(x), x); });
+        L.forEach(function(x) { mL.set(self.idOf(x), x); });
+        R.forEach(function(x) { mR.set(self.idOf(x), x); });
+        const out = [];
+        R.forEach(function(r) {                       // 並び順はクラウドを基本にする
+          const k = self.idOf(r), inB = mB.has(k), inL = mL.has(k);
+          if (!inL) { if (!inB) out.push(r); return; }                 // 手元に無い: 前回あった＝手元で削除／前回も無い＝クラウドで追加
+          const l = mL.get(k);
+          if (!inB || self.eq(l, r)) { out.push(l); return; }          // 両方で同じidを追加／同じ内容 → 手元のオブジェクトをそのまま使う
+          out.push(self.eq(l, mB.get(k)) ? r : l);                     // 手元で変えていなければクラウド、変えていれば手元
+        });
+        L.forEach(function(l) {                       // クラウドに無いもの
+          const k = self.idOf(l); if (mR.has(k)) return;
+          if (!mB.has(k)) { out.push(l); return; }                     // 手元で追加
+          if (!self.eq(l, mB.get(k))) out.push(l);                     // クラウドで削除・手元で変更 → 手元の変更を残す
+        });                                                            // （クラウドで削除・手元は変えていない → 削除）
+        return out;
+      },
+      mergeMap: function(B, L, R) {
+        if (!this.isObj(B) || !this.isObj(L) || !this.isObj(R)) return this.eq(L, B) ? R : L;
+        const self = this, has = function(o, k) { return Object.prototype.hasOwnProperty.call(o, k) && o[k] !== undefined; }, out = {};
+        Object.keys(R).forEach(function(k) {
+          if (!has(R, k)) return;
+          const inB = has(B, k), inL = has(L, k);
+          if (!inL) { if (!inB) out[k] = R[k]; return; }
+          if (!inB || self.eq(L[k], R[k])) { out[k] = L[k]; return; }
+          out[k] = self.eq(L[k], B[k]) ? R[k] : L[k];
+        });
+        Object.keys(L).forEach(function(k) {
+          if (!has(L, k) || has(R, k)) return;
+          if (!has(B, k)) { out[k] = L[k]; return; }
+          if (!self.eq(L[k], B[k])) out[k] = L[k];
+        });
+        return out;
+      },
+      merge: function(f, B, L, R) {
+        const k = this.kind(f);
+        B = this.norm(f, B); L = this.norm(f, L); R = this.norm(f, R);
+        let out = (k === 'list') ? this.mergeList(B, L, R) : (k === 'map') ? this.mergeMap(B, L, R) : ((this.eq(L, B) && !this.eq(L, R)) ? R : L);
+        if (this.NOEMPTY.indexOf(f) >= 0 && !(Array.isArray(out) && out.length)) out = R.length ? R : L;
+        return out;
+      },
+      // 並び順だけの違いは「同じ」とみなす（画面側が表示用に並べ替えることがあるため）
+      same: function(f, a, b) {
+        a = this.norm(f, a); b = this.norm(f, b);
+        if (this.kind(f) === 'list' && this.keyed(a) && this.keyed(b)) {
+          if (a.length !== b.length) return false;
+          const self = this, mb = new Map(); b.forEach(function(x) { mb.set(self.idOf(x), x); });
+          for (let i = 0; i < a.length; i++) { const k = this.idOf(a[i]); if (!mb.has(k) || !this.eq(a[i], mb.get(k))) return false; }
+          return true;
+        }
+        return this.eq(a, b);
+      },
+      // App[f] に反映。配列・マップは入れ物をそのまま使い、中身だけ入れ替える（処理の途中で持っている参照を切らない）
+      put: function(f, v) {
+        const cur = App[f], k = this.kind(f);
+        if (cur === v) return;
+        if (k === 'list' && Array.isArray(cur) && Array.isArray(v)) { const items = v.slice(); cur.length = 0; for (let i = 0; i < items.length; i++) cur.push(items[i]); return; }
+        if (k === 'map' && this.isObj(cur) && this.isObj(v)) {
+          const nv = Object.assign({}, v);
+          Object.keys(cur).forEach(function(key) { if (!Object.prototype.hasOwnProperty.call(nv, key)) delete cur[key]; });
+          Object.keys(nv).forEach(function(key) { cur[key] = nv[key]; });
+          return;
+        }
+        App[f] = v;
+      },
+      snap: function(src) { const self = this, o = {}; this.fields().forEach(function(f) { o[f] = self.copy(self.norm(f, src[f])); }); return o; },
+      persist: function() { try { Storage.set('syncBase', this.base); } catch (_) {} },
+      // 起動時に1回（initApp の最初）。手元の操作が始まる前に呼ぶこと
+      init: function() {
+        let b = null;
+        try { b = Storage.get('syncBase', null); } catch (_) { b = null; }
+        if (!this.isObj(b)) {
+          // v3.3.5 以前からの切り替え直後: この端末に保存済みの内容があれば、それを「前回そろえた内容」とみなす。
+          // 何も保存されていない端末（初めて開いた・キャッシュを消した）は null のまま＝クラウドをそのまま採用する
+          let cached = false;
+          try { cached = localStorage.getItem('kintai_employees') !== null; } catch (_) {}
+          b = cached ? this.snap(App) : null;
+        } else {
+          const self = this; this.fields().forEach(function(f) { b[f] = self.norm(f, b[f]); });
+        }
+        this.base = b;
+      },
+      // クラウドの内容を取り込む（起動時の読み込み・リアルタイム受信）。戻り値＝まだクラウドに出していない手元の変更があるか
+      pull: function(data) {
+        const self = this;
+        this.fields().forEach(function(f) {
+          const R = self.norm(f, data[f]);
+          if (data[f] === undefined) return;                                          // クラウドに項目そのものが無い時は手元のまま（削除とはみなさない）
+          if (self.base === null) {
+            if (self.NOEMPTY.indexOf(f) >= 0 && !R.length) return;
+            self.put(f, R);
+          } else {
+            self.put(f, self.merge(f, self.base[f], App[f], R));
+          }
+        });
+        const nb = {};
+        this.fields().forEach(function(f) { nb[f] = self.copy(self.norm(f, data[f] === undefined ? (self.base ? self.base[f] : undefined) : data[f])); });
+        this.base = nb;
+        this.persist();
+        return this.dirty();
+      },
+      dirty: function() {
+        if (this.base === null) return false;
+        const self = this;
+        return this.fields().some(function(f) { return !self.same(f, App[f], self.base[f]); });
+      },
+      // 保存トランザクションの中で、クラウドに書く内容を作る（ここでは App を変えない）
+      plan: function(remote) {
+        const self = this, out = {}, localAt = {};
+        this.fields().forEach(function(f) {
+          const L = self.norm(f, App[f]), R = self.norm(f, remote[f]);
+          let v;
+          if (self.base === null || remote[f] === undefined) {
+            // 一度もそろえていない端末は手元の内容では書かない（クラウドのまま）。クラウドに項目そのものが無い時だけ手元を書く
+            v = (remote[f] !== undefined) ? R : L;
+            if (self.NOEMPTY.indexOf(f) >= 0 && !(v && v.length)) v = R.length ? R : L;
+          } else {
+            v = self.merge(f, self.base[f], L, R);
+          }
+          out[f] = self.copy(v);          // 書き込む内容は複製（undefined の項目を落とす。以後 App 側を変えても影響しない）
+          localAt[f] = self.copy(L);
+        });
+        return { out: out, localAt: localAt, hadBase: this.base !== null };
+      },
+      // 保存が確定した後: クラウド側の変更を手元へ取り込み、base を「いま書いた内容」にする。
+      //   書き込み中（確定待ちの間）に手元で行った操作は消さない。
+      commit: function(pl) {
+        const self = this;
+        this.fields().forEach(function(f) {
+          self.put(f, self.merge(f, pl.localAt[f], App[f], self.copy(pl.out[f])));
+        });
+        this.base = this.copy(pl.out);
+        this.persist();
+        try {
+          Storage.set('employees', App.employees); Storage.set('jobsites', App.jobSites); Storage.set('corrections', App.corrections);
+          Storage.set('addressRequests', App.addressRequests); Storage.set('overtimeRequests', App.overtimeRequests);
+          Storage.set('deletedEmployees', App.deletedEmployees); Storage.set('siteDailyReports', App.siteDailyReports);
+          Storage.set('siteFinanceData', App.siteFinanceData); Storage.set('monthlyConfirmations', App.monthlyConfirmations);
+          Storage.set('announcement', App.announcement);
+        } catch (_) {}
+      },
+      // 手元にだけ残っている変更・打刻があれば、少し待ってから送り直す（多重・連発を防ぐ: 60秒に1回・1回の起動で5回まで）
+      resendSoon: function() {
+        if (this._resendTimer || this._resendCount >= 5) return;
+        const wait = Math.max(1500, 60000 - (Date.now() - this._resendAt));
+        const self = this;
+        this._resendTimer = setTimeout(function() {
+          self._resendTimer = null;
+          if (!self.dirty() && !FirebaseSync._hasLocalOnly) return;
+          self._resendCount++; self._resendAt = Date.now();
+          FirebaseSync.saveAllToFirebase();
+        }, this._resendAt ? wait : 1500);
+      }
+    };
+
     const FirebaseSync = {
       // Firebaseが信頼できるデータソース（Single Source of Truth）
       // LocalStorageはキャッシュとしてのみ使用
@@ -3363,18 +3765,136 @@
         }
       },
       
+      // 【v3.3.6】保存の計画を立てる（同期処理・await なし）。App.* の「今」の内容とクラウドの内容から、
+      //   main と月別保管に書く内容を決める。got＝このトランザクションで読んだ保管ドキュメント（月→打刻の配列）。
+      //   final=false の時、まだ読んでいない保管月が必要なら needMonths に入れて返す（呼び出し側が読んでから立て直す）。
+      //   final=true の時、読めていない月の打刻は main に残す（次の保存で移す）。
+      _planSave: function(remote, got, idxMonths, final) {
+        const remoteRecords = Array.isArray(remote.records) ? remote.records : [];
+        const localRecords = Array.isArray(App.records) ? App.records : [];
+
+        // ---- 打刻を id で突き合わせる（同じ id は updatedAt が新しい方。同時刻は 手元 ＞ main ＞ 保管）----
+        const merged = new Map();
+        Object.keys(got).forEach(function(m) {
+          got[m].forEach(function(r) { if (!r || !r.id) return; const ex = merged.get(r.id); if (!ex || Arc.ts(r) > Arc.ts(ex)) merged.set(r.id, r); });
+        });
+        for (const r of remoteRecords) {
+          if (!r || !r.id) continue;
+          const ex = merged.get(r.id);
+          if (!ex || Arc.ts(r) >= Arc.ts(ex)) merged.set(r.id, r);
+        }
+        for (const local of localRecords) {
+          if (!local || !local.id) continue;
+          const existing = merged.get(local.id);
+          if (!existing) { merged.set(local.id, local); continue; }          // 手元にだけある＝新しい打刻
+          if (Arc.ts(local) >= Arc.ts(existing)) merged.set(local.id, local);
+        }
+
+        // ---- 削除済みid（tombstone）: 手元とクラウドを合算して適用（削除した打刻が突き合わせで復活しないように）----
+        const remoteTombstones = Array.isArray(remote.deletedRecordIds) ? remote.deletedRecordIds : [];
+        const localTombstones = Array.isArray(App.deletedRecordIds) ? App.deletedRecordIds : [];
+        const tombstoneSet = new Set([...remoteTombstones, ...localTombstones]);
+        // バックアップ復元で明示的に戻した打刻は削除済みから外す
+        if (App._restoreIds && App._restoreIds.size) { App._restoreIds.forEach(function(id) { tombstoneSet.delete(id); }); }
+        for (const deadId of tombstoneSet) merged.delete(deadId);
+        const mergedTombstones = Array.from(tombstoneSet);
+        const finalRecords = Array.from(merged.values());
+
+        // ---- 古い月は月別保管ドキュメントへ。main には直近の月だけ ----
+        const arcCut = Arc.cutoff();
+        let mainRecords = finalRecords;
+        const arcNext = {};      // 読んだ月の、書き込み後の中身（月→配列）
+        const arcWrites = {};    // 実際に書き換える月
+        const arcBackups = {};   // 書き換える前の中身を残す月（既にある打刻が消える・変わる時だけ）
+        let needMonths = [], needIdx = false;
+        const bkDay = App.getToday();
+        if (!Arc.disabled) {
+          const byMonth = {};
+          const nowMonthOf = new Map();
+          finalRecords.forEach(function(r) {
+            const m = Arc.monthOf(r);
+            nowMonthOf.set(r.id, m);
+            if (Arc.isOld(r, arcCut)) (byMonth[m] = byMonth[m] || []).push(r);
+          });
+          const remoteMainIds = new Set(); remoteRecords.forEach(function(r) { if (r && r.id) remoteMainIds.add(r.id); });
+          const dirty = new Set(Object.keys(got));
+          // 保管に移す・保管を直す必要がある月: main にまだ残っている／保管に無い／保管より新しい
+          Object.keys(byMonth).forEach(function(m) {
+            const c = Arc.cache[m];
+            if (byMonth[m].some(function(r) { return remoteMainIds.has(r.id) || !c || !c.has(r.id) || Arc.ts(r) > Arc.ts(c.get(r.id)); })) dirty.add(m);
+          });
+          // 保管の中に、削除済みの打刻・別の月へ日付を直した打刻が残っている月
+          Object.keys(Arc.cache).forEach(function(m) {
+            if (dirty.has(m)) return;
+            for (const id of Arc.cache[m].keys()) {
+              if (tombstoneSet.has(id) || (nowMonthOf.has(id) && nowMonthOf.get(id) !== m)) { dirty.add(m); break; }
+            }
+          });
+          needMonths = Array.from(dirty).filter(function(m) { return !(m in got); });
+          needIdx = dirty.size > 0;
+          const keepInMain = new Set(needMonths);      // まだ読めていない月の打刻は main に残す（final の時だけ使われる）
+          mainRecords = finalRecords.filter(function(r) { return !Arc.isOld(r, arcCut) || keepInMain.has(Arc.monthOf(r)); });
+          Object.keys(got).forEach(function(m) {
+            const prev = got[m];
+            const next = finalRecords.filter(function(r) { return nowMonthOf.get(r.id) === m && Arc.isOld(r, arcCut); });
+            arcNext[m] = next;
+            if (!Arc.sameRecs(prev, next)) {
+              arcWrites[m] = next;
+              const nm = new Map(); next.forEach(function(r) { nm.set(r.id, r); });
+              // 既にある打刻が消える・変わる時は、書き換える前の中身を残す（同じ月はその日の最初の1回だけ＝その日の修正を始める前の状態）
+              if (Arc._bkDone[m] !== bkDay && prev.some(function(r) { return r && r.id && (!nm.has(r.id) || (nm.get(r.id) !== r && Sync3.canon(nm.get(r.id)) !== Sync3.canon(r))); })) arcBackups[m] = prev;
+            }
+          });
+        }
+        const remoteArcMonths = Array.isArray(remote.archivedMonths) ? remote.archivedMonths : [];
+        const archivedMonths = Array.from(new Set(remoteArcMonths.concat(Arc.months || [], idxMonths || [],
+          Object.keys(arcNext).filter(function(m) { return arcNext[m].length; })))).sort();
+        const writeIdx = idxMonths !== null && (Object.keys(arcWrites).length > 0 || archivedMonths.join(',') !== idxMonths.slice().sort().join(','));
+
+        // ---- 打刻以外の項目（3者比較）----
+        const nr = Sync3.plan(remote);
+
+        // ---- main に書く内容（このアプリが知らない項目がクラウドにあれば、そのまま残す）----
+        const nowIso = new Date().toISOString();
+        const mainDoc = Object.assign({}, remote);
+        Sync3.fields().forEach(function(f) { mainDoc[f] = nr.out[f]; });
+        mainDoc.records = mainRecords;
+        mainDoc.archivedMonths = archivedMonths;
+        // 月別保管を書き換えた印（月ごと）。他の端末はこの印が変わった月だけ保管を読み直す（古い月の追加・修正が、開き直さなくても届くように）
+        const arcRev = Object.assign({}, Sync3.isObj(remote.arcRev) ? remote.arcRev : {});
+        const revStamp = nowIso + '#' + Math.random().toString(36).slice(2, 6);
+        Object.keys(arcWrites).forEach(function(m) { arcRev[m] = revStamp; });
+        if (Object.keys(arcRev).length) mainDoc.arcRev = arcRev;
+        mainDoc.deletedRecordIds = mergedTombstones;
+        mainDoc.lastUpdated = nowIso;
+
+        // ---- 保護: これから書く内容で、クラウドにある打刻が1件も失われないことを確かめる（削除済みを除く）----
+        const willHave = new Set();
+        mainRecords.forEach(function(r) { willHave.add(r.id); });
+        Object.keys(arcNext).forEach(function(m) { arcNext[m].forEach(function(r) { willHave.add(r.id); }); });
+        let lost = 0;
+        remoteRecords.forEach(function(r) { if (r && r.id && !tombstoneSet.has(r.id) && !willHave.has(r.id)) lost++; });
+        Object.keys(got).forEach(function(m) { got[m].forEach(function(r) { if (r && r.id && !tombstoneSet.has(r.id) && !willHave.has(r.id)) lost++; }); });
+
+        // 初めて月別保管に分ける時（クラウドに保管の月がまだ1つも無い）: 分ける前の main を丸ごと1件バックアップに残す
+        const firstSplit = !Arc.disabled && remoteArcMonths.length === 0 && idxMonths !== null && idxMonths.length === 0 && Object.keys(arcWrites).length > 0 && remoteRecords.length > 0;
+
+        return {
+          firstSplit: firstSplit, remote: remote, arcRev: arcRev, bkDay: bkDay,
+          remoteCount: remoteRecords.length, localCount: localRecords.length,
+          finalRecords: finalRecords, mainRecords: mainRecords, mergedTombstones: mergedTombstones, tombstoneSize: tombstoneSet.size,
+          arcNext: arcNext, arcWrites: arcWrites, arcBackups: arcBackups, archivedMonths: archivedMonths, writeIdx: writeIdx,
+          needMonths: needMonths, needIdx: needIdx, nr: nr, mainDoc: mainDoc, nowIso: nowIso, lost: lost
+        };
+      },
+
       // ===========================================================================
-      // 【v3.0.0 修正】saveAllToFirebase
-      //   問題: 旧版は「ローカルの App.records をそのまま Firebase に上書き」していた。
-      //         この方式だと、複数端末が同時に save したときに「先に保存した端末の更新」を
-      //         「後で保存した端末」が古いローカル状態で塗りつぶしてしまう（競合上書き）。
-      //         これが4月中の「打刻が消える」バグの根本原因。
-      //
-      //   修正: Firestoreトランザクション (runTransaction) を使い、
-      //         「リモートを読む → ローカルとマージ → 書き戻す」を原子的に実行。
-      //         records 配列は id をキーにマージ。両方にあるレコードは
-      //         updatedAt(または clockInTime) が新しい方を採用。
-      //         他端末で新規打刻されたレコードは消えずに保持される。
+      // 【v3.0.0】saveAllToFirebase（トランザクションで「クラウドを読む → 手元と突き合わせる → 書き戻す」）
+      // 【v3.3.5】古い月の打刻は月別保管ドキュメント（kintaiData/arc_YYYY-MM）へ（1MB上限の対策。削除はしない）
+      // 【v3.3.6】①保管ドキュメントを読んで待っている間に入った打刻を取りこぼさないよう、読み終えてから計画を立て直す
+      //           （計画を立ててから App を更新するまで await を挟まない）
+      //           ②打刻以外の項目は3者比較（Sync3）で、手元で変えた所だけを書く
+      //           ③保管ドキュメントの既存の打刻が消える・変わる時は、書き換える前の中身を kintaiBackups に残す
       // ===========================================================================
       saveAllToFirebase: async function() {
         if (typeof db === 'undefined' || !db) {
@@ -3390,114 +3910,110 @@
           }
           return true;  // 成功扱い（LocalStorageに保存済み）
         }
-        
+
         try {
           const docRef = db.collection('kintaiData').doc('main');
-          
+          let done = null;
+
           const result = await db.runTransaction(async function(tx) {
+            done = null;
             const snap = await tx.get(docRef);
             const remote = snap.exists ? snap.data() : {};
-            const remoteRecords = Array.isArray(remote.records) ? remote.records : [];
-            const localRecords = Array.isArray(App.records) ? App.records : [];
-            
-            // ---- records を id ベースでマージ ----
-            const merged = new Map();
-            
-            // まずリモート分を全部入れる
-            for (const r of remoteRecords) {
-              if (r && r.id) merged.set(r.id, r);
-            }
-            
-            // ローカル分をマージ
-            for (const local of localRecords) {
-              if (!local || !local.id) continue;
-              const existing = merged.get(local.id);
-              if (!existing) {
-                // ローカルにのみある = 新規打刻
-                merged.set(local.id, local);
-              } else {
-                // 両方にある = updatedAt(なければclockInTime)が新しい方を採用
-                const lt = new Date(local.updatedAt || local.clockInTime || local.addedAt || 0).getTime();
-                const rt = new Date(existing.updatedAt || existing.clockInTime || existing.addedAt || 0).getTime();
-                if (lt >= rt) {
-                  merged.set(local.id, local);
-                }
-                // remote のほうが新しければ上書きしない（remote版が残る）
+            const got = {};
+            let idxMonths = null;
+            let plan = null;
+            for (let round = 0; round < 5; round++) {
+              const p = FirebaseSync._planSave(remote, got, idxMonths, false);
+              const needIdx = p.needIdx && idxMonths === null;
+              if (!p.needMonths.length && !needIdx) { plan = p; break; }
+              // 読み込み（トランザクションは書き込みより前に全部読む）。この待ち時間の間に手元が変わるので、読み終えたら計画を立て直す
+              if (needIdx) {
+                const snapI = await tx.get(Arc.idxRef());
+                idxMonths = (snapI.exists && Array.isArray(snapI.data().months)) ? snapI.data().months : [];
+              }
+              for (const m of p.needMonths) {
+                const snapA = await tx.get(Arc.ref(m));
+                got[m] = snapA.exists && Array.isArray(snapA.data().records) ? snapA.data().records : [];
               }
             }
-            
-            // 【v3.1.0 ①-C】tombstone(削除済みid)に載っているレコードはマージ結果から除外
-            //   これにより「削除したのにマージで復活する」往復バグを止める。
-            //   ローカルとリモート双方のtombstoneを合算して適用。
-            const remoteTombstones = Array.isArray(remote.deletedRecordIds) ? remote.deletedRecordIds : [];
-            const localTombstones = Array.isArray(App.deletedRecordIds) ? App.deletedRecordIds : [];
-            const tombstoneSet = new Set([...remoteTombstones, ...localTombstones]);
-            // 【v3.3.2】バックアップ復元で明示的に戻したレコードはtombstoneから除外
-            if (App._restoreIds && App._restoreIds.size) { App._restoreIds.forEach(function(id){ tombstoneSet.delete(id); }); }
-            for (const deadId of tombstoneSet) {
-              merged.delete(deadId);
+            if (!plan) plan = FirebaseSync._planSave(remote, got, idxMonths, true);
+            // ======== ここから下は await なし（計画 → 書き込み指示 → 手元の更新 までを一続きで行う）========
+
+            // ---- 安全チェック ----
+            if (plan.lost > 0) {
+              const msgL = '[Firebase v3] 保護機能: クラウドにある打刻 ' + plan.lost + ' 件が書き込み後に無くなる計算になったため、保存を中止しました';
+              console.error(msgL);
+              throw new Error(msgL);
             }
-            const mergedTombstones = Array.from(tombstoneSet);
-            
-            const finalRecords = Array.from(merged.values());
-            // 【v3.3.2】Firestore 1ドキュメント上限(1MB)の監視。上限に達すると全端末の保存が失敗するため事前に警告
-            try {
-              const payloadStr = JSON.stringify({ r: finalRecords, d: App.siteDailyReports || {}, f: App.siteFinanceData || {}, c: App.corrections || [], o: App.overtimeRequests || [], t: mergedTombstones, e: App.employees || [], s: App.jobSites || [] });
-              const approxBytes = (typeof TextEncoder !== 'undefined') ? new TextEncoder().encode(payloadStr).length : payloadStr.length * 2;
-              App._docApproxBytes = approxBytes;
-              if (approxBytes > 850 * 1024 && !App._sizeWarningShown) {
-                App._sizeWarningShown = true;
-                setTimeout(function(){ try { alert('⚠️ 勤怠データの容量が上限(1MB)に近づいています（約' + Math.round(approxBytes / 1024) + 'KB）。\n上限に達すると全端末で保存できなくなります。古い年度の記録を別保存へ分離する対応が必要です（削除ではありません）。'); } catch(_){} }, 0);
-              }
-            } catch (_) {}
-            
-            // ---- 安全チェック: マージ後がリモートの95%未満なら異常 ----
-            // ※ tombstoneによる正当な削除分は減少して当然なので、
-            //   「リモート件数 - tombstone件数」を基準に判定する。
-            const expectedMin = Math.max(0, remoteRecords.length - tombstoneSet.size);
-            if (remoteRecords.length > 5 && finalRecords.length < expectedMin * 0.95) {
-              const msg = '[Firebase v3] 保護機能: マージ後records件数(' + finalRecords.length + ')が想定下限(' + expectedMin + ')の95%未満。保存中止';
+            // マージ後がリモートの95%未満なら異常（tombstoneによる正当な削除分は差し引く）
+            const expectedMin = Math.max(0, plan.remoteCount - plan.tombstoneSize);
+            if (plan.remoteCount > 5 && plan.finalRecords.length < expectedMin * 0.95) {
+              const msg = '[Firebase v3] 保護機能: マージ後records件数(' + plan.finalRecords.length + ')が想定下限(' + expectedMin + ')の95%未満。保存中止';
               console.error(msg);
               throw new Error(msg);
             }
-            
+            // 1ドキュメントの上限（1MB）: 超える内容は Firestore が受け付けない。大きさを覚えておき、画面と警告に使う
+            let docBytes = 0;
+            try { docBytes = fsDocSize(plan.mainDoc); } catch (_) {}
+            plan.docBytes = docBytes;
+
             // ---- 書き込み ----
-            tx.set(docRef, {
-              employees: App.employees && App.employees.length > 0 ? App.employees : (remote.employees || []),
-              jobSites: App.jobSites && App.jobSites.length > 0 ? App.jobSites : (remote.jobSites || []),
-              records: finalRecords,
-              deletedRecordIds: mergedTombstones,
-              corrections: App.corrections || remote.corrections || [],
-              addressRequests: App.addressRequests || remote.addressRequests || [],
-              overtimeRequests: App.overtimeRequests || remote.overtimeRequests || [],
-              deletedEmployees: App.deletedEmployees || remote.deletedEmployees || [],
-              siteDailyReports: App.siteDailyReports || remote.siteDailyReports || {},
-              siteFinanceData: App.siteFinanceData || remote.siteFinanceData || {},
-              monthlyConfirmations: App.monthlyConfirmations !== undefined ? App.monthlyConfirmations : (remote.monthlyConfirmations || {}),
-              announcement: App.announcement !== undefined ? App.announcement : (remote.announcement || null),
-              lastUpdated: new Date().toISOString()
+            if (!Arc.noBk && plan.firstSplit) {
+              // 【v3.3.6】月別保管へ初めて分ける直前の main を、そのままの形で1件残す（万一の時に分ける前へ戻せるように）
+              try {
+                const pre = Object.assign({}, plan.remote, { kind: 'premigrate', backupDate: plan.nowIso, recordsCount: plan.remoteCount, employeesCount: Array.isArray(plan.remote.employees) ? plan.remote.employees.length : 0, note: '月別保管に分ける直前の全データ' });
+                if (fsDocSize(pre) < FS_DOC_LIMIT - 4096) tx.set(db.collection('kintaiBackups').doc('premigrate_' + plan.nowIso.replace(/[-:.TZ]/g, '').slice(0, 14)), pre);
+              } catch (_) {}
+            }
+            if (!Arc.noBk) {
+              Object.keys(plan.arcBackups).forEach(function(m) {
+                const bid = 'arcbk_' + m + '_' + plan.nowIso.replace(/[-:.TZ]/g, '').slice(0, 14) + '_' + Math.random().toString(36).slice(2, 6);
+                tx.set(db.collection('kintaiBackups').doc(bid), { kind: 'arc', month: m, records: plan.arcBackups[m], recordsCount: plan.arcBackups[m].length, savedAt: plan.nowIso, note: '保管ドキュメント ' + m + ' の書き換え前の中身' });
+              });
+            }
+            Object.keys(plan.arcWrites).forEach(function(m) {
+              tx.set(Arc.ref(m), { month: m, records: plan.arcWrites[m], lastUpdated: plan.nowIso });
             });
-            
-            // ---- ローカル状態もマージ結果で更新（消えていた他端末の打刻が復活する）----
-            App.records = finalRecords;
-            App._firebaseRecordsCount = finalRecords.length;
-            App.deletedRecordIds = mergedTombstones;
-            App._restoreIds = null;
-            
+            if (plan.writeIdx) tx.set(Arc.idxRef(), { months: plan.archivedMonths, lastUpdated: plan.nowIso });
+            tx.set(docRef, plan.mainDoc);
+            if (Object.keys(plan.arcWrites).length) console.log('[保管] 月別保管に書き込み: ' + Object.keys(plan.arcWrites).join(', ') + ' / main=' + plan.mainRecords.length + '件');
+
+            // ---- 手元も突き合わせ結果で更新（他端末の打刻が入る）----
+            App.records = plan.finalRecords;
+            App._firebaseRecordsCount = plan.finalRecords.length;
+            App.deletedRecordIds = plan.mergedTombstones;
             // 【v3.0.0】スナップショットを更新（次回save時の差分判定用）
             try {
               App._recordsSnapshot = {};
-              for (const r of finalRecords) {
+              for (const r of plan.finalRecords) {
                 if (r && r.id) App._recordsSnapshot[r.id] = JSON.parse(JSON.stringify(r));
               }
             } catch (_) {}
-            
-            console.log('[Firebase v3] saveAllToFirebase 完了 local=' + localRecords.length + ' remote=' + remoteRecords.length + ' merged=' + finalRecords.length);
+
+            console.log('[Firebase v3] saveAllToFirebase 完了 local=' + plan.localCount + ' remote=' + plan.remoteCount + ' merged=' + plan.finalRecords.length);
+            done = plan;
             return true;
           });
-          
+
+          // ======== 書き込みが確定した後 ========
+          if (done) FirebaseSync._afterSave(done);
           return result;
         } catch (e) {
+          // 保管まわりの書き込みがセキュリティルールで拒否された場合は、段階的に従来方式へ戻して保存し直す（打刻を失わない）
+          if (e && (e.code === 'permission-denied' || /permission/i.test(e.message || ''))) {
+            if (!Arc.disabled && !Arc.noBk) {
+              // まず「書き換え前コピー」（kintaiBackups/arcbk_…）だけをやめて、もう一度
+              Arc.noBk = true;
+              console.warn('[保管] 書き換え前コピーを付けずに保存し直します');
+              return await FirebaseSync.saveAllToFirebase();
+            }
+            if (!Arc.disabled) {
+              Arc.disabled = true;
+              console.warn('[保管] 月別保管への書き込みが拒否されたため、従来方式で保存し直します');
+              try { alert('⚠️ 古い月の打刻を別の保管場所に移そうとしましたが、Firebaseの権限で拒否されました。\n今回は従来どおり保存します（打刻は失われません）。\n\nFirebaseのセキュリティルールで kintaiData の他のドキュメント（arc_年-月・arcIndex）への読み書きを許可してください。許可するまで1MBの上限は解消されません。'); } catch (_) {}
+              return await FirebaseSync.saveAllToFirebase();
+            }
+          }
           console.error('[Firebase v3] saveAllToFirebase 失敗:', e);
           // ユーザーへの通知（連続エラー時のスパムを避けるため、5秒に1回まで）
           const now = Date.now();
@@ -3510,7 +4026,46 @@
           return false;
         }
       },
-      
+
+      // 【v3.3.6】保存が確定した後の後始末（保管の中身・月の一覧・打刻以外の項目の base・容量の表示）
+      _afterSave: function(plan) {
+        try {
+          Object.keys(plan.arcNext).forEach(function(m) {
+            const mp = new Map(); plan.arcNext[m].forEach(function(r) { mp.set(r.id, JSON.parse(JSON.stringify(r))); }); Arc.cache[m] = mp;
+          });
+          Arc.months = plan.archivedMonths;
+          Arc.failed = (Arc.failed || []).filter(function(m) { return !(m in plan.arcNext); });
+          if (!Arc.noBk) Object.keys(plan.arcBackups).forEach(function(m) { Arc._bkDone[m] = plan.bkDay; });
+          // このトランザクションで読んだ月は最新の中身を持っているので、印も最新にする
+          Object.keys(plan.arcNext).forEach(function(m) { if (plan.arcRev[m] !== undefined) Arc.rev[m] = plan.arcRev[m]; });
+        } catch (e) { console.warn('[保管] 後始末に失敗:', e && e.message); }
+        App._restoreIds = null;
+        FirebaseSync._hasLocalOnly = false;
+        try { Sync3.commit(plan.nr); } catch (e) { console.warn('[同期] 打刻以外の項目の取り込みに失敗:', e && e.message); }
+        try { Storage.set('deletedRecordIds', App.deletedRecordIds); } catch (_) {}
+        App._docBytes = plan.docBytes || 0;
+        FirebaseSync._sizeWarn();
+      },
+      _hasLocalOnly: false,
+
+      // 【v3.3.6】1MB上限の警告。80%を超えたら管理者・副管理者に、95%を超えたら全員に（1回の起動で1度だけ）
+      _sizeWarn: function() {
+        try {
+          const b = App._docBytes || 0;
+          if (!b || App._sizeWarningShown) return;
+          const pct = b / FS_DOC_LIMIT;
+          const role = App.currentUser ? App.currentUser.role : null;
+          const isMgr = role === 'admin' || role === 'subadmin';
+          if (pct > 0.95 || (pct > 0.8 && isMgr)) {
+            App._sizeWarningShown = true;
+            const msg = '⚠️ 勤怠データの保存場所が上限(1,024KB)に近づいています（' + Math.round(b / 1024) + 'KB・' + Math.round(pct * 100) + '%）。\n上限に達すると全端末で保存できなくなります。\n\n'
+              + (Arc.disabled ? '古い月の打刻を月別の保管場所へ移す処理が、Firebaseの権限で止められています。セキュリティルールで kintaiData の arc_年-月・arcIndex への読み書きを許可してください。'
+                              : '古い月の打刻は自動で月別の保管場所へ移します（削除はしません）。この表示が続く場合は管理者に連絡してください。');
+            setTimeout(function() { try { alert(msg); } catch (_) {} }, 0);
+          }
+        } catch (_) {}
+      },
+
       // ===========================================================================
       // 【v3.0.0】deleteOneRecord - 単一レコードを確実に削除
       //   問題: saveAllToFirebase はマージ方式なので、ローカルから削除しても
@@ -3535,60 +4090,108 @@
           } catch (_) {}
           return true;
         }
-        
+
         try {
           const docRef = db.collection('kintaiData').doc('main');
-          
+          let arcDone = null;
+
           const result = await db.runTransaction(async function(tx) {
+            arcDone = null;
             const snap = await tx.get(docRef);
             const remote = snap.exists ? snap.data() : {};
             const remoteRecords = Array.isArray(remote.records) ? remote.records : [];
-            
+
+            // 【v3.3.5】月別保管に入っている打刻の削除は、その保管ドキュメントからも外す（読みは書きより前）
+            let arcDelMonth = null, arcPrev = null;
+            if (!Arc.disabled) {
+              Object.keys(Arc.cache).forEach(function(m) { if (Arc.cache[m].has(recordId)) arcDelMonth = m; });
+              if (!arcDelMonth) {
+                // 【v3.3.6】保管の中身を読めていない端末でも、手元の打刻が保管済みの月のものなら保管ドキュメントを確かめる
+                const lr = (App.records || []).find(function(r) { return r && r.id === recordId; });
+                if (lr && Arc.isOld(lr, Arc.cutoff()) && (Arc.months || []).indexOf(Arc.monthOf(lr)) >= 0) arcDelMonth = Arc.monthOf(lr);
+              }
+              if (arcDelMonth) {
+                const snapA = await tx.get(Arc.ref(arcDelMonth));
+                arcPrev = snapA.exists && Array.isArray(snapA.data().records) ? snapA.data().records : null;
+              }
+            }
+            // ======== ここから下は await なし ========
             const finalRecords = remoteRecords.filter(r => r && r.id !== recordId);
-            
+
             // 安全チェック: 1件削除のはずが2件以上消えていたら異常
             if (finalRecords.length < remoteRecords.length - 1) {
               const msg = '[Firebase v3] 保護機能: 削除予定1件のはずが' + (remoteRecords.length - finalRecords.length) + '件減少。中止';
               console.error(msg);
               throw new Error(msg);
             }
-            
-            // 【v3.1.0 ①-C】tombstone(墓標)を記録
-            //   削除したidをdeletedRecordIdsに残すことで、他端末のマージ書き込みや
-            //   リアルタイム同期がこのレコードを「まだローカルにある」と誤認して
-            //   復活させてしまう往復バグを原理的に防ぐ。
+
+            // 【v3.1.0 ①-C】tombstone(墓標)を記録（他端末の書き込みやリアルタイム同期で復活しないように）
             const remoteTombstones = Array.isArray(remote.deletedRecordIds) ? remote.deletedRecordIds : [];
             const tombstoneSet = new Set(remoteTombstones);
             tombstoneSet.add(recordId);
             const newTombstones = Array.from(tombstoneSet);
-            
-            tx.update(docRef, {
-              records: finalRecords,
-              deletedRecordIds: newTombstones,
-              lastUpdated: new Date().toISOString()
+            const nowIso = new Date().toISOString();
+
+            let arcNextRecs = null;
+            if (arcDelMonth && arcPrev && arcPrev.some(function(r) { return r && r.id === recordId; })) {
+              arcNextRecs = arcPrev.filter(function(r) { return r && r.id !== recordId; });
+              if (arcNextRecs.length < arcPrev.length - 1) throw new Error('[Firebase v3] 保護機能: 保管ドキュメントから2件以上が消える計算になったため中止');
+              if (!Arc.noBk && Arc._bkDone[arcDelMonth] !== App.getToday()) {
+                // 【v3.3.6】書き換える前の中身を残す（同じ月はその日の最初の1回だけ）
+                const bid = 'arcbk_' + arcDelMonth + '_' + nowIso.replace(/[-:.TZ]/g, '').slice(0, 14) + '_' + Math.random().toString(36).slice(2, 6);
+                tx.set(db.collection('kintaiBackups').doc(bid), { kind: 'arc', month: arcDelMonth, records: arcPrev, recordsCount: arcPrev.length, savedAt: nowIso, note: '保管ドキュメント ' + arcDelMonth + ' の書き換え前の中身（1件削除）' });
+              }
+              tx.set(Arc.ref(arcDelMonth), { month: arcDelMonth, records: arcNextRecs, lastUpdated: nowIso });
+            }
+            const upd = { records: finalRecords, deletedRecordIds: newTombstones, lastUpdated: nowIso };
+            let revStampD = null;
+            if (arcNextRecs) {
+              // 月別保管を書き換えた印（他の端末がその月を読み直す合図）
+              revStampD = nowIso + '#' + Math.random().toString(36).slice(2, 6);
+              upd.arcRev = Object.assign({}, Sync3.isObj(remote.arcRev) ? remote.arcRev : {});
+              upd.arcRev[arcDelMonth] = revStampD;
+            }
+            tx.update(docRef, upd);
+            arcDone = arcNextRecs ? { m: arcDelMonth, recs: arcNextRecs, rev: revStampD } : (arcDelMonth ? { m: arcDelMonth, recs: null } : null);
+
+            // 【v3.3.6】手元の更新: クラウドの main を基本に、手元にしか無い打刻（保管分・まだ送れていない打刻）と、
+            //   手元の方が新しい打刻は残す（旧: main の中身で置き換えるため、未送信の打刻と古い月が手元から消えた）
+            const tombAll = new Set(newTombstones.concat(Array.isArray(App.deletedRecordIds) ? App.deletedRecordIds : []));
+            const mp = new Map();
+            finalRecords.forEach(function(r) { if (r && r.id) mp.set(r.id, r); });
+            (App.records || []).forEach(function(l) {
+              if (!l || !l.id || l.id === recordId || tombAll.has(l.id)) return;
+              const ex = mp.get(l.id);
+              if (!ex || Arc.ts(l) > Arc.ts(ex)) mp.set(l.id, l);
             });
-            
-            App.records = finalRecords;
+            App.records = Array.from(mp.values());
             App._firebaseRecordsCount = finalRecords.length;
-            App.deletedRecordIds = newTombstones;
-            
+            App.deletedRecordIds = Array.from(tombAll);
+
             // 【v3.0.0】LocalStorageも更新（リロード時の整合性）
             try { Storage.set('records', App.records); } catch (_) {}
             try { Storage.set('deletedRecordIds', App.deletedRecordIds); } catch (_) {}
-            
+
             try {
               App._recordsSnapshot = {};
-              for (const r of finalRecords) {
+              for (const r of App.records) {
                 if (r && r.id) App._recordsSnapshot[r.id] = JSON.parse(JSON.stringify(r));
               }
             } catch (_) {}
-            
+
             console.log('[Firebase v3] deleteOneRecord 完了 id=' + recordId + ' before=' + remoteRecords.length + ' after=' + finalRecords.length + ' tombstones=' + newTombstones.length);
             return true;
           });
-          
+
+          // 書き込みが確定してから、保管の中身の覚えを直す
+          if (arcDone && arcDone.recs) { const mpD = new Map(); arcDone.recs.forEach(function(r) { mpD.set(r.id, JSON.parse(JSON.stringify(r))); }); Arc.cache[arcDone.m] = mpD; if (arcDone.rev) Arc.rev[arcDone.m] = arcDone.rev; if (!Arc.noBk) Arc._bkDone[arcDone.m] = App.getToday(); }
+          else if (arcDone && Arc.cache[arcDone.m]) Arc.cache[arcDone.m].delete(recordId);
           return result;
         } catch (e) {
+          if (e && (e.code === 'permission-denied' || /permission/i.test(e.message || '')) && !Arc.noBk) {
+            Arc.noBk = true;
+            return await FirebaseSync.deleteOneRecord(recordId);
+          }
           console.error('[Firebase v3] deleteOneRecord 失敗:', e);
           try {
             alert('削除に失敗しました：\n' + (e.message || e) + '\n\n通信状態を確認して、もう一度お試しください。');
@@ -3596,7 +4199,7 @@
           return false;
         }
       },
-      
+
       // Firebaseから読み込み（これが唯一の信頼できるソース）
       loadAllFromFirebase: async function() {
         const data = await this.loadFromFirebase('kintaiData');
@@ -3605,9 +4208,9 @@
           App._firebaseRecordsCount = data.records ? data.records.length : 0;
           console.log('[Firebase] records件数:', App._firebaseRecordsCount);
           
-          // Firebaseのデータで上書き（Firebaseが正）
-          if (data.employees && data.employees.length > 0) App.employees = data.employees;
-          if (data.jobSites && data.jobSites.length > 0) App.jobSites = data.jobSites;
+          // 【v3.3.6】従業員・現場などの「打刻以外の項目」は、下の Sync3.pull でまとめて取り込む（3者比較）
+          try { App._docBytes = fsDocSize(data); } catch (_) {}
+          const remoteMainIds = new Set();
           // 【v3.2.0】recordsは「リモート優先＋未アップロードのローカル打刻を保持」でマージ
           //   旧: 完全上書きだったため、オフライン中の打刻が次回起動時に消失していた。
           //   削除済みかどうかの判定はtombstone(deletedRecordIds)が担う。
@@ -3619,14 +4222,12 @@
               Array.isArray(App.deletedRecordIds) ? App.deletedRecordIds : []
             ));
             const map = new Map();
-            for (const r of remoteRecords) { if (r && r.id) map.set(r.id, r); }
-            let localOnlyCount = 0;
+            for (const r of remoteRecords) { if (r && r.id) { map.set(r.id, r); remoteMainIds.add(r.id); } }
             for (const l of localRecords) {
               if (!l || !l.id || tombSet.has(l.id)) continue;
               const ex = map.get(l.id);
               if (!ex) {
                 map.set(l.id, l);
-                localOnlyCount++;
               } else {
                 const lt = new Date(l.updatedAt || l.clockInTime || l.addedAt || 0).getTime();
                 const rt = new Date(ex.updatedAt || ex.clockInTime || ex.addedAt || 0).getTime();
@@ -3635,17 +4236,7 @@
             }
             tombSet.forEach(function(deadId) { map.delete(deadId); });
             App.records = Array.from(map.values());
-            if (localOnlyCount > 0) {
-              console.log('[Firebase v3.2] 未アップロードのローカル打刻 ' + localOnlyCount + ' 件を検出 → クラウドへ再送予約');
-              setTimeout(function() { FirebaseSync.saveAllToFirebase(); }, 1500);
-            }
           }
-          if (data.corrections) App.corrections = data.corrections;
-          if (data.addressRequests) App.addressRequests = data.addressRequests;
-          if (data.overtimeRequests) App.overtimeRequests = data.overtimeRequests;
-          if (data.deletedEmployees) App.deletedEmployees = data.deletedEmployees;
-          if (data.siteDailyReports) App.siteDailyReports = data.siteDailyReports;
-          if (data.siteFinanceData) App.siteFinanceData = data.siteFinanceData;
           // 【v3.1.0 ①-C】tombstoneを取得し、records から削除済みidを除外（保険）
           // 【v3.2.0】ローカル分と合算（オフライン中に行った削除のtombstoneを消さない）
           if (data.deletedRecordIds) {
@@ -3660,10 +4251,46 @@
             App.records = App.records.filter(r => r && !_tombstones.has(r.id));
             App._firebaseRecordsCount = App.records.length;
           }
+          // 【v3.3.5】月別保管ドキュメントの打刻を合流（画面・CSV・修正で全期間が見えるように）
+          try {
+            const idxMonths = await Arc.readIndex();
+            const arcMonths = Array.from(new Set((Array.isArray(data.archivedMonths) ? data.archivedMonths : []).concat(idxMonths))).sort();
+            Arc.months = arcMonths;
+            if (arcMonths.length) {
+              const tombA = new Set(Array.isArray(App.deletedRecordIds) ? App.deletedRecordIds : []);
+              // 【v3.3.6】ログイン時にもう一度ここを通る。読み込み済みで、書き換えの印（arcRev）も変わっていない月は読み直さない（毎回 全期間をダウンロードしない）
+              const revNow = Sync3.isObj(data.arcRev) ? data.arcRev : {};
+              const toLoad = arcMonths.filter(function(m) { return !Arc.cache[m] || (revNow[m] !== undefined && revNow[m] !== Arc.rev[m]); });
+              const arcRecs = await Arc.load(toLoad, tombA);
+              toLoad.forEach(function(m) { if ((Arc.failed || []).indexOf(m) < 0 && revNow[m] !== undefined) Arc.rev[m] = revNow[m]; });
+              const mp = new Map();
+              (App.records || []).forEach(function(r) { if (r && r.id) mp.set(r.id, r); });
+              arcRecs.forEach(function(r) { const ex = mp.get(r.id); if (!ex || Arc.ts(r) > Arc.ts(ex)) mp.set(r.id, r); });
+              App.records = Array.from(mp.values());
+              console.log('[保管] ' + arcMonths.length + 'ヶ月分 ' + arcRecs.length + '件を合流');
+            }
+          } catch (e) { console.warn('[保管] 合流に失敗:', e && e.message); }
           App.sanitizeRecords('クラウド同期');
-          // 【v3.1.0 ②】月次確認完了フラグを取得
-          if (data.monthlyConfirmations !== undefined) App.monthlyConfirmations = data.monthlyConfirmations || {};
-          if (data.announcement !== undefined) App.announcement = data.announcement;
+          // 【v3.3.6】まだクラウドに無い手元の打刻（圏外で打った分など）を数える。
+          //   旧（v3.3.5）: 月別保管を合流する前に数えていたため、保管済みの古い月がすべて「未送信」と数えられ、起動のたびに保存が走っていた
+          try {
+            let localOnlyCount = 0;
+            const failedM = new Set(Arc.failed || []);
+            (App.records || []).forEach(function(r) {
+              if (!r || !r.id || remoteMainIds.has(r.id)) return;
+              const m = Arc.monthOf(r);
+              if (m && failedM.has(m)) return;                       // 読めなかった保管月の分は判定できない（保存の時に確かめる）
+              if (m && Arc.cache[m] && Arc.cache[m].has(r.id)) return;
+              localOnlyCount++;
+            });
+            if (localOnlyCount > 0) {
+              console.log('[Firebase v3.2] 未アップロードのローカル打刻 ' + localOnlyCount + ' 件を検出 → クラウドへ再送予約');
+              FirebaseSync._hasLocalOnly = true;
+              Sync3.resendSoon();
+            }
+          } catch (_) {}
+          // 【v3.3.6】打刻以外の項目（従業員・現場・修正依頼・各種申請・日報・収支・月次確認・お知らせ）を3者比較で取り込む
+          if (Sync3.pull(data)) Sync3.resendSoon();
           
           // LocalStorageにキャッシュ（バックアップ目的）
           Storage.set('employees', App.employees);
@@ -3775,20 +4402,12 @@
             }
           } catch (_) {}
           
-          // その他フィールドはリモートを採用（管理者操作の即時反映）
-          if (data.employees && data.employees.length > 0) App.employees = data.employees;
-          if (data.jobSites && data.jobSites.length > 0) App.jobSites = data.jobSites;
-          if (data.corrections) App.corrections = data.corrections;
-          if (data.addressRequests) App.addressRequests = data.addressRequests;
-          if (data.overtimeRequests) App.overtimeRequests = data.overtimeRequests;
-          if (data.deletedEmployees) App.deletedEmployees = data.deletedEmployees;
-          if (data.siteDailyReports) App.siteDailyReports = data.siteDailyReports;
-          if (data.siteFinanceData) App.siteFinanceData = data.siteFinanceData;
+          // 【v3.3.6】打刻以外の項目は3者比較で取り込む（旧: クラウドの内容で丸ごと置き換え → まだ送れていない手元の変更が消えた）
+          let nrDirty = false;
+          try { nrDirty = Sync3.pull(data); } catch (e) { console.warn('[同期] 取り込みに失敗:', e && e.message); }
+          try { App._docBytes = fsDocSize(data); } catch (_) {}
           // 【v3.1.0 ①-C】tombstoneはローカルとリモートを合算して保持（削除の取り消し防止）
           App.deletedRecordIds = Array.from(tombstoneSet);
-          // 【v3.1.0 ②】月次確認完了フラグを受信
-          if (data.monthlyConfirmations !== undefined) App.monthlyConfirmations = data.monthlyConfirmations || {};
-          if (data.announcement !== undefined) App.announcement = data.announcement;
           
           // LocalStorageキャッシュ
           Storage.set('employees', App.employees);
@@ -3805,29 +4424,49 @@
           Storage.set('announcement', App.announcement);
           
           console.log('[Firebase v3] リアルタイム更新受信 remote=' + remoteRecords.length + ' merged=' + finalRecords.length);
+          if (nrDirty) Sync3.resendSoon();
+          // 【v3.3.6】他の端末が月別保管（古い月）を書き換えていたら、その月だけ読み直す
+          try { Arc.checkRev(data.arcRev); } catch (_) {}
           
           // 画面更新
+          // 【v3.3.6】入力の途中は描き直さない。旧: 他の人が打刻するたびに今の画面を丸ごと描き直すため、
+          //   入力中の文字・選択（修正依頼・現場名・メモ・パスワード変更など）が消えていた。データは手元に取り込み済みなので、次に画面を開いた時に反映される
           if (App.currentView !== 'login' && App.currentView !== 'accessAuth' && App.currentUser) {
-            Views.render(App.currentView);
+            if (FirebaseSync._userIsEditing()) App._renderPending = true;
+            else Views.render(App.currentView);
           }
         }, function(error) {
           console.error('[Firebase v3] リアルタイム同期エラー:', error);
         });
       },
       
+      // 【v3.3.6】入力の途中か（入力欄にカーソルがある／この画面を開いてから何か入力・選択した）
+      _userIsEditing: function() {
+        try {
+          if (App._dirtyForm) return true;
+          const ae = document.activeElement;
+          if (ae && ae !== document.body && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && !/^(button|submit|reset)$/i.test(ae.type || '') && ae.closest && ae.closest('#app')) return true;
+        } catch (_) {}
+        return false;
+      },
+
       // 【バックアップ機能】
       // Firestoreの別コレクションに日付別でバックアップ
-      createBackup: async function() {
+      createBackup: async function(fixedId) {
         if (!db) { console.warn('[Firebase v3] DB未接続、createBackup スキップ'); return null; }
         const now = new Date();
         const dateStr = now.toISOString().slice(0, 10); // YYYY-MM-DD
         const timeStr = now.toISOString().slice(11, 19).replace(/:/g, ''); // HHMMSS
-        const backupId = `backup_${dateStr}_${timeStr}`;
+        const backupId = fixedId || `backup_${dateStr}_${timeStr}`;   // 【v3.3.6】自動バックアップは日付ごとに決まった名前（auto_YYYY-MM-DD）
         
+        // 【v3.3.5】クラウドのバックアップも1ドキュメント1MBが上限。古い月は月別保管ドキュメントにあるので、直近の月だけ入れる
+        const bkCut = Arc.cutoff();
+        const bkRecords = Arc.disabled ? App.records : (App.records || []).filter(function(r) { return !Arc.isOld(r, bkCut); });
         const backupData = {
           employees: App.employees,
           jobSites: App.jobSites,
-          records: App.records,
+          records: bkRecords,
+          recordsFrom: Arc.disabled ? null : bkCut,
           corrections: App.corrections || [],
           addressRequests: App.addressRequests || [],
           deletedEmployees: App.deletedEmployees || [],
@@ -3838,7 +4477,7 @@
           monthlyConfirmations: App.monthlyConfirmations || {},  // 【v3.3.2】
           deletedRecordIds: App.deletedRecordIds || [],          // 【v3.3.2】
           backupDate: now.toISOString(),
-          recordsCount: App.records.length,
+          recordsCount: bkRecords.length,
           employeesCount: App.employees.length
         };
         
@@ -3917,7 +4556,9 @@
           // 復元
           App.employees = data.employees || App.employees;
           App.jobSites = data.jobSites || App.jobSites;
-          App.records = uniqueRecords;
+          // 【v3.3.6】バックアップに入っているのが直近の月だけの時（recordsFrom あり）、それより古い月（月別保管にある分）は手元に残す
+          const keepOld = data.recordsFrom ? (App.records || []).filter(r => r && r.workDate && r.workDate < data.recordsFrom && !seenIds.has(r.id)) : [];
+          App.records = uniqueRecords.concat(keepOld);
           // 【v3.3.2】復元したレコードはtombstone（削除済みid）から外す。旧: 削除済みidが残ったままsaveすると
           //   マージ時に再び消され、「削除を取り消す目的の復元」が効いていなかった
           const restoredIds = new Set(uniqueRecords.map(r => r.id));
@@ -3949,6 +4590,9 @@
       },
       
       // 自動バックアップ（1日1回）
+      // 【v3.3.6】全端末あわせて1日1件にする。旧: 端末ごとに1日1件（全員が毎日開くと、同じ内容の1件0.9MB近いバックアップが
+      //   1日に人数分たまり、Firestoreの保存容量を月に数百MBずつ使っていた）。その日の分が既にあれば作らない。
+      //   作成に失敗した日は「済み」の印を付けない（旧: 失敗しても印を付け、その日は二度と作らなかった）
       startAutoBackup: function() {
         const lastBackup = localStorage.getItem('lastAutoBackup');
         const today = App.getToday();
@@ -3956,9 +4600,18 @@
         // 今日まだバックアップしていなければ実行
         if (lastBackup !== today && App.records.length > 0) {
           setTimeout(async () => {
-            await this.createBackup();
-            localStorage.setItem('lastAutoBackup', today);
-            console.log('[自動バックアップ] 完了');
+            try {
+              if (!db) return;
+              const autoId = 'auto_' + today;
+              let exists = false;
+              try { const sn = await db.collection('kintaiBackups').doc(autoId).get(); exists = sn.exists; } catch (_) {}
+              if (!exists) {
+                const made = await this.createBackup(autoId);
+                if (!made) return;
+                console.log('[自動バックアップ] 完了 ' + autoId);
+              }
+              localStorage.setItem('lastAutoBackup', today);
+            } catch (e) { console.warn('[自動バックアップ] 失敗:', e && e.message); }
           }, 5000); // 起動5秒後に実行
         }
       }
@@ -3966,13 +4619,56 @@
 
     // 強制リセット（バージョン管理）
     const DATA_VERSION = 'v6_firebase';
-    const APP_VERSION = 'v3.3.4';
-    const APP_UPDATE_DATE = '2026/09/14';
+    const APP_VERSION = 'v3.3.6';   // 【v3.3.6】2026-12-29 全数点検の修正（保存中の打刻の取りこぼし防止・打刻以外の項目の3者比較・2027年の祝日・更新の再読み込みループ防止・自動バックアップ1日1件 ほか）     // 【v3.3.5】古い月の打刻を月別の保管ドキュメント（kintaiData/arc_YYYY-MM）へ移して1MB上限を回避（削除はしない・画面・CSV・給与からは今まで通り見える）
+    const APP_UPDATE_DATE = '2026/12/30';
     if (localStorage.getItem('kintai_version') !== DATA_VERSION) {
       localStorage.setItem('kintai_version', DATA_VERSION);
     }
     
     // 【重要】Firebaseから最新バージョンをチェックして強制更新
+    // 【v3.3.6】再読み込みするのは「この画面の版が配信設定（appConfig/version の current）より古い時」だけ。同じ版に向けては2回まで。
+    //   旧: 版の文字が違えば必ず再読み込み → GitHubに新しい版を貼ってから配信設定を直すまでの間や、
+    //       GitHub側の反映が遅れている間、開いた端末が再読み込みを繰り返して打刻できなくなった
+    const VerInfo = { server: null, ahead: null, stale: null, asked: false };
+    function cmpVersion(a, b) {   // a が古い:-1 ／ 同じ:0 ／ a が新しい:1 ／ 読めない形式:null
+      const pa = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(a || '')), pb = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(b || ''));
+      if (!pa || !pb) return null;
+      for (let i = 1; i <= 3; i++) { const d = (+pa[i]) - (+pb[i]); if (d) return d < 0 ? -1 : 1; }
+      return 0;
+    }
+    function showStaleBanner(latest) {
+      try {
+        if (document.getElementById('verStaleBar')) return;
+        const d = document.createElement('div');
+        d.id = 'verStaleBar';
+        d.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:99999;background:#b45309;color:#fff;font-size:13px;padding:8px 12px;display:flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap;';
+        const t = document.createElement('span');
+        t.textContent = '新しい版（' + latest + '）があります。この画面は ' + APP_VERSION + ' です。';
+        const b = document.createElement('button');
+        b.textContent = '再読み込み';
+        b.style.cssText = 'padding:4px 12px;border:none;border-radius:4px;background:#fff;color:#b45309;font-size:13px;cursor:pointer;';
+        b.addEventListener('click', function() {
+          try { sessionStorage.removeItem('kintai_ver_reload'); } catch (_) {}
+          window.location.href = window.location.href.split('?')[0] + '?t=' + Date.now();
+        });
+        d.appendChild(t); d.appendChild(b);
+        document.body.appendChild(d);
+      } catch (_) {}
+    }
+    // この画面の版が配信設定より新しい時、管理者に配信設定の更新を1回たずねる（Firebaseコンソールで current を書き換える手間をなくす）
+    async function offerPublishVersion() {
+      if (!VerInfo.ahead || VerInfo.asked || !db) return;
+      if (window.location.protocol !== 'https:') return;   // 手元のファイルから開いた時は配信しない
+      VerInfo.asked = true;
+      if (!confirm('この画面は新しい版 ' + APP_VERSION + ' です。\n全端末への配信設定は ' + VerInfo.ahead + ' のままです。\n\n全端末を ' + APP_VERSION + ' に切り替えますか？\n（OK を押すと、他の端末は次に開いた時に新しい版になります）')) return;
+      try {
+        await db.collection('appConfig').doc('version').set({ current: APP_VERSION, updatedAt: new Date().toISOString() }, { merge: true });
+        VerInfo.ahead = null; VerInfo.server = APP_VERSION;
+        alert('配信設定を ' + APP_VERSION + ' に更新しました。');
+      } catch (e) {
+        alert('配信設定を更新できませんでした（' + ((e && (e.code || e.message)) || '') + '）。\n\nFirebaseコンソール → Firestore → appConfig → version の current を「' + APP_VERSION + '」に書き換えてください。');
+      }
+    }
     (async function checkLatestVersion() {
       try {
         // 【v3.0.0】Firebase が使用不可の場合は早期リターン
@@ -3987,20 +4683,36 @@
           const savedVersion = localStorage.getItem('kintai_app_version');
           
           console.log('[バージョン] 現在:', APP_VERSION, '/ Firebase:', latestVersion, '/ 保存:', savedVersion);
+          VerInfo.server = latestVersion || null;
+          const rel = latestVersion ? cmpVersion(APP_VERSION, latestVersion) : 0;
           
-          // Firebaseのバージョンと現在のバージョンが違う場合、強制リロード
-          if (latestVersion && APP_VERSION !== latestVersion) {
-            console.log('[更新] 新しいバージョンが利用可能:', latestVersion);
-            // キャッシュをクリア
-            if ('caches' in window) {
-              const names = await caches.keys();
-              await Promise.all(names.map(name => caches.delete(name)));
+          if (latestVersion && APP_VERSION !== latestVersion && rel !== 1) {
+            // この画面が古い（または版の形式が読めない）→ 再読み込み。同じ版に向けては2回まで（回数はこのタブとURLの両方で数える）
+            let st = null;
+            try { st = JSON.parse(sessionStorage.getItem('kintai_ver_reload') || 'null'); } catch (_) {}
+            let n = (st && st.target === latestVersion) ? (parseInt(st.n, 10) || 0) : 0;
+            const mu = /[?&]vr=(\d+)/.exec(window.location.search || '');
+            if (mu) n = Math.max(n, parseInt(mu[1], 10) || 0);
+            if (n < 2) {
+              console.log('[更新] 新しいバージョンが利用可能:', latestVersion);
+              try { sessionStorage.setItem('kintai_ver_reload', JSON.stringify({ target: latestVersion, n: n + 1 })); } catch (_) {}
+              // キャッシュをクリア
+              if ('caches' in window) {
+                const names = await caches.keys();
+                await Promise.all(names.map(name => caches.delete(name)));
+              }
+              // URLにタイムスタンプを付けて強制リロード
+              const timestamp = new Date().getTime();
+              const currentUrl = window.location.href.split('?')[0];
+              window.location.href = currentUrl + '?t=' + timestamp + '&vr=' + (n + 1);
+              return;
             }
-            // URLにタイムスタンプを付けて強制リロード
-            const timestamp = new Date().getTime();
-            const currentUrl = window.location.href.split('?')[0];
-            window.location.href = currentUrl + '?t=' + timestamp;
-            return;
+            // 2回読み直しても新しい版が来ない（GitHub側の反映待ちなど）→ 今の版のまま使えるようにして、下に知らせを出す
+            VerInfo.stale = latestVersion;
+            if (document.body) showStaleBanner(latestVersion); else window.addEventListener('DOMContentLoaded', function() { showStaleBanner(latestVersion); });
+          } else {
+            try { sessionStorage.removeItem('kintai_ver_reload'); } catch (_) {}
+            if (rel === 1) VerInfo.ahead = latestVersion;
           }
         }
         
@@ -4067,6 +4779,9 @@
       // 【v3.2.0】共通ヘルパー
       // ===========================================================================
       // 削除したレコードIDをtombstoneに登録（マージによる復活を防止）
+      // 【v3.3.6】打刻・申請の id。時刻（ミリ秒）だけだと、別々の端末で同じ瞬間に作った2件が同じ id になり、片方がもう片方を上書きする。
+      //   乱数を足して重ならないようにする（時刻なしの記録の追加で既に使っている形と同じ）
+      newId: function() { return Date.now().toString() + '_' + Math.random().toString(36).slice(2, 10); },
       markRecordsDeleted: function(ids) {
         if (!Array.isArray(this.deletedRecordIds)) this.deletedRecordIds = [];
         const set = new Set(this.deletedRecordIds);
@@ -4439,7 +5154,11 @@
       },
 
       isHoliday: function(dateStr) {
-        return HOLIDAYS[dateStr] || null;
+        // 【v3.3.6】表にある年は表、無い年は計算
+        const y = String(dateStr || '').slice(0, 4);
+        if (HOLIDAY_TABLE_YEARS[y]) return HOLIDAYS[dateStr] || null;
+        if (!/^\d{4}$/.test(y)) return null;
+        return calcHolidays(+y)[dateStr] || null;
       },
 
       generateCalendar: function(year, month) {
@@ -4558,6 +5277,8 @@
         const app = document.getElementById('app');
         app.innerHTML = this[view] ? this[view]() : this.login();
         this.bindEvents(view);
+        // 【v3.3.6】画面を描き直したら「入力の途中」の印を消す（描き直しで消える入力欄が change を出すことがあるので、最後に消す）
+        App._dirtyForm = false; App._renderPending = false;
       },
 
       login: function() {
@@ -4691,8 +5412,15 @@
         let breakInfoHtml = '';
         if (App.currentUser.role === 'parttime') {
           // 年初からの累計計算
-          const currentYear = new Date().getFullYear();
+          const currentYear = parseInt(App.getToday().slice(0, 4), 10);   // 【v3.3.6】JST基準
           const yearStart = currentYear + '-01-01';
+          // 【v3.3.6】年収の壁は年ごとに額が違う（旧: 2025年の額のまま）
+          //   税の扶養: 2025年 123万円 → 2026・2027年 136万円（所得62万円以下） → 2028年以降 131万円（現行法）
+          //   所得税  : 2025年 160万円 → 2026・2027年 178万円（基礎控除104万＋給与所得控除74万） → 2028年以降 168万円（99万＋69万・現行法）
+          //   社会保険の106万円（月額8.8万円の賃金要件）は 2026年10月に撤廃
+          const wallFuyo = currentYear <= 2025 ? 123 : (currentYear <= 2027 ? 136 : 131);
+          const wallTax = currentYear <= 2025 ? 160 : (currentYear <= 2027 ? 178 : 168);
+          const wallTaxDesc = currentYear <= 2025 ? '基礎控除95万+給与所得控除65万' : (currentYear <= 2027 ? '基礎控除104万+給与所得控除74万' : '基礎控除99万+給与所得控除69万');
           const yearRecords = App.records.filter(r => 
             r.employeeId === App.currentUser.id && 
             r.workDate >= yearStart && 
@@ -4737,10 +5465,10 @@
             </div>
             
             <div class="income-wall-card">
-              <h3 class="income-wall-title">📊 年収の壁（2025年〜）</h3>
+              <h3 class="income-wall-title">📊 年収の壁（${currentYear}年）</h3>
               <p class="income-wall-subtitle">出典: 国税庁・厚生労働省</p>
               <div class="income-wall-table">
-                <div class="income-wall-row ${estimatedIncome < 1060000 ? 'safe' : 'over'}">
+                ${currentYear <= 2025 ? `<div class="income-wall-row ${estimatedIncome < 1060000 ? 'safe' : 'over'}">
                   <div class="income-wall-left">
                     <span class="income-wall-amount">106万円</span>
                     <span class="income-wall-type">社会保険</span>
@@ -4748,14 +5476,14 @@
                   <div class="income-wall-right">
                     <span class="income-wall-desc">従業員51人以上の企業で週20時間以上勤務の場合、社会保険加入義務が発生</span>
                   </div>
-                </div>
-                <div class="income-wall-row ${estimatedIncome < 1230000 ? 'safe' : 'over'}">
+                </div>` : ''}
+                <div class="income-wall-row ${estimatedIncome <= wallFuyo * 10000 ? 'safe' : 'over'}">
                   <div class="income-wall-left">
-                    <span class="income-wall-amount">123万円</span>
+                    <span class="income-wall-amount">${wallFuyo}万円</span>
                     <span class="income-wall-type">税制（扶養）</span>
                   </div>
                   <div class="income-wall-right">
-                    <span class="income-wall-desc">配偶者控除・扶養控除の上限（2025年〜）</span>
+                    <span class="income-wall-desc">配偶者控除・扶養控除の上限（給与収入だけの場合・${currentYear}年分）</span>
                   </div>
                 </div>
                 <div class="income-wall-row ${estimatedIncome < 1300000 ? 'safe' : 'over'}">
@@ -4767,13 +5495,13 @@
                     <span class="income-wall-desc">社会保険の扶養から外れる（国保・国民年金加入）</span>
                   </div>
                 </div>
-                <div class="income-wall-row ${estimatedIncome < 1600000 ? 'safe' : 'over'}">
+                <div class="income-wall-row ${estimatedIncome <= wallTax * 10000 ? 'safe' : 'over'}">
                   <div class="income-wall-left">
-                    <span class="income-wall-amount">160万円</span>
+                    <span class="income-wall-amount">${wallTax}万円</span>
                     <span class="income-wall-type">所得税</span>
                   </div>
                   <div class="income-wall-right">
-                    <span class="income-wall-desc">所得税が発生（基礎控除95万+給与所得控除65万）</span>
+                    <span class="income-wall-desc">所得税が発生（${wallTaxDesc}・${currentYear}年分）</span>
                   </div>
                 </div>
               </div>
@@ -6458,7 +7186,7 @@
                 <span class="master-name">🏗️ ${esc(site.name)}</span>
               </div>
               <p class="master-detail">${esc(site.address || '住所未設定')}</p>
-              <p class="master-detail" style="font-size: 12px; color: #64748b;">勤怠記録: ${recordCount}件${App._docApproxBytes ? '　／　推定データ量: ' + Math.round(App._docApproxBytes / 1024) + 'KB（上限1,024KB）' : ''}</p>
+              <p class="master-detail" style="font-size: 12px; color: #64748b;">勤怠記録: ${recordCount}件</p>
               <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap;">
                 <button class="toggle-btn ${site.isActive ? 'active' : 'inactive'}" data-site="${site.id}">${site.isActive ? '有効' : '無効'}</button>
                 <button class="merge-site-btn" data-site-id="${site.id}" data-site-name="${esc(site.name)}" style="padding: 6px 12px; background: #f59e0b; color: #fff; border: none; border-radius: 4px; font-size: 12px; cursor: pointer;">統合</button>
@@ -6796,6 +7524,14 @@
                   <span>住所変更届</span>
                   <span>${addressRequestCount}件</span>
                 </div>
+                <div class="cleanup-stat-row">
+                  <span>クラウドの保存量（上限1,024KB）</span>
+                  <span>${App._docBytes ? Math.round(App._docBytes / 1024) + 'KB（' + Math.round(App._docBytes / FS_DOC_LIMIT * 100) + '%）' : '—'}</span>
+                </div>
+                <div class="cleanup-stat-row">
+                  <span>月別保管に移した打刻</span>
+                  <span>${Arc.disabled ? '停止中（Firebaseの権限）' : ((Arc.months || []).length + 'ヶ月分 ' + Object.keys(Arc.cache).reduce(function(n, m) { return n + Arc.cache[m].size; }, 0) + '件' + ((Arc.failed || []).length ? '（読み込めない月: ' + Arc.failed.join('・') + '）' : ''))}</span>
+                </div>
               </div>
             </div>
             
@@ -6873,10 +7609,19 @@
       },
 
       csvExport: function() {
-        // 月の選択肢を生成（過去12ヶ月）
+        // 月の選択肢を生成（過去12ヶ月。【v3.3.6】それより古い打刻があれば、一番古い月まで。旧: 13ヶ月以上前の月はCSVに出せなかった）
         let monthOptions = '';
         const today = new Date();
-        for (let i = 0; i < 12; i++) {
+        let csvMonths = 12;
+        try {
+          let oldest = null;
+          (App.records || []).forEach(function(r) { if (r && typeof r.workDate === 'string' && /^\d{4}-\d{2}/.test(r.workDate) && (!oldest || r.workDate < oldest)) oldest = r.workDate; });
+          if (oldest) {
+            const span = (today.getFullYear() - parseInt(oldest.slice(0, 4), 10)) * 12 + (today.getMonth() + 1 - parseInt(oldest.slice(5, 7), 10)) + 1;
+            csvMonths = Math.min(120, Math.max(12, span));
+          }
+        } catch (_) {}
+        for (let i = 0; i < csvMonths; i++) {
           const d = new Date(today.getFullYear(), today.getMonth() - i, 1);
           const value = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
           const label = d.getFullYear() + '年' + (d.getMonth() + 1) + '月';
@@ -7072,6 +7817,10 @@
               if (emp) {
                 App.currentUser = emp;
                 loginError.classList.remove('show');
+                // 【v3.3.6】この画面の版が配信設定より新しければ、管理者に全端末への配信をたずねる
+                if (emp.role === 'admin') setTimeout(function() { try { offerPublishVersion(); } catch (_) {} }, 2500);
+                // 【v3.3.6】1MB上限の警告（管理者・副管理者には80%から）
+                setTimeout(function() { try { FirebaseSync._sizeWarn(); } catch (_) {} }, 3000);
                 
                 // IDを自動記憶
                 localStorage.setItem('kintai_saved_id', id);
@@ -7288,7 +8037,7 @@
                 
                 // 申請データを作成（新しい形式）
                 App.corrections.push({
-                  id: Date.now().toString(),
+                  id: App.newId(),
                   type: 'timeCorrection',
                   employeeId: App.currentUser.id,
                   employeeName: App.currentUser.name,
@@ -7394,7 +8143,7 @@
               }
               
               App.addressRequests.push({
-                id: Date.now().toString(),
+                id: App.newId(),
                 employeeId: App.currentUser.id,
                 employeeName: App.currentUser.name,
                 newAddress: newAddress,
@@ -7434,7 +8183,7 @@
               if (dupOt > 0 && !confirm('この日は既に残業 ' + dupOt + ' 時間が登録されています。\n追加で ' + hours + ' 時間を登録しますか？')) return;
               if (!hasRec && !confirm(workDate + ' の出勤記録がありません。\nこのまま残業だけ登録しますか？')) return;
               // 即時承認として登録
-              const requestId = Date.now().toString();
+              const requestId = App.newId();
               App.overtimeRequests.push({
                 id: requestId,
                 employeeId: App.currentUser.id,
@@ -7897,7 +8646,7 @@
                 
                 // 新しい記録を作成
                 const newRecord = {
-                  id: Date.now().toString(),
+                  id: App.newId(),
                   employeeId: empId,
                   employeeName: emp.name,
                   jobSiteId: site.id,
@@ -8266,7 +9015,7 @@
               const shiftType = (clockInHour >= 17 || clockInHour < 5) ? 'night' : 'day';
 
               const newRecord = {
-                id: Date.now().toString(),
+                id: App.newId(),
                 employeeId: App.currentUser.id,
                 employeeName: App.currentUser.name,
                 jobSiteId: siteId,
@@ -9087,7 +9836,7 @@
                 
                 // 新しい記録を作成
                 const newRecord = {
-                  id: Date.now().toString(),
+                  id: App.newId(),
                   employeeId: emp.id,
                   employeeName: emp.name,
                   jobSiteId: site.id,
@@ -9881,7 +10630,7 @@
                 } else {
                   // 新規記録を追加
                   const newRecord = {
-                    id: Date.now().toString(),
+                    id: App.newId(),
                     employeeId: correction.employeeId,
                     employeeName: correction.employeeName,
                     jobSiteId: correction.jobSiteId,
@@ -10075,7 +10824,7 @@
               // 申請記録も作成（承認済みとして）
               if (!App.overtimeRequests) App.overtimeRequests = [];
               App.overtimeRequests.push({
-                id: Date.now().toString(),
+                id: App.newId(),
                 employeeId: employeeId,
                 employeeName: employee.name,
                 workDate: workDate,
@@ -10144,6 +10893,7 @@
           const exportBackup = document.getElementById('exportBackup');
           if (exportBackup) {
             exportBackup.addEventListener('click', function() {
+              if ((Arc.failed || []).length && !confirm('月別保管のうち ' + Arc.failed.join('・') + ' を読み込めていません。\nこのまま出力すると、その月の打刻がファイルに入りません。\n\n（キャンセルして、通信状態を確認のうえ画面を開き直すことをおすすめします）\nこのまま出力しますか？')) return;
               const backupData = {
                 exportDate: new Date().toISOString(),
                 version: '1.0',
@@ -10212,6 +10962,13 @@
                     if (backupData.data.monthlyConfirmations) App.monthlyConfirmations = backupData.data.monthlyConfirmations;
                     if (backupData.data.deletedRecordIds) App.deletedRecordIds = backupData.data.deletedRecordIds;
                     if (backupData.data.announcement !== undefined) App.announcement = backupData.data.announcement;
+                    // 【v3.3.6】ファイルから戻した打刻は「削除済み」の印から外す（クラウド側の印も外す）。
+                    //   旧: 印が残ったまま保存するため、削除を取り消すつもりで復元しても、戻した打刻がすぐ消し直された（クラウドのバックアップからの復元は v3.3.2 で対応済み）
+                    if (Array.isArray(backupData.data.records)) {
+                      const restoredIds = new Set(backupData.data.records.map(function(r) { return r && r.id; }).filter(Boolean));
+                      App.deletedRecordIds = (App.deletedRecordIds || []).filter(function(id) { return !restoredIds.has(id); });
+                      App._restoreIds = restoredIds;
+                    }
                     
                     App.save();
                     alert('バックアップを復元しました');
@@ -10410,6 +11167,10 @@
               const exportType = document.querySelector('input[name="exportType"]:checked').value;
               const records = App.records.filter(r => r.workDate && r.workDate.startsWith(month));
 
+              if ((Arc.failed || []).indexOf(month) >= 0) {
+                alert('この月の打刻（月別保管）をまだ読み込めていません。\n通信状態を確認して、画面を開き直してからもう一度出力してください。');
+                return;
+              }
               if (records.length === 0) {
                 alert('選択した月のデータがありません');
                 return;
@@ -10598,6 +11359,8 @@
     async function initApp() {
       document.getElementById('app').innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100vh;flex-direction:column;"><div style="font-size:48px;margin-bottom:20px;">⏳</div><div style="color:#94a3b8;">データ同期中...</div></div>';
       
+      // 【v3.3.6】打刻以外の項目の3者比較の準備（手元の操作が始まる前に、端末に保存済みの内容を「前回そろえた内容」として覚える）
+      try { Sync3.init(); } catch (e) { console.warn('[同期] 初期化に失敗:', e && e.message); }
       try {
         // 【v3.2.0】ルールが認証必須の場合に備え、先に匿名認証を確立
         await ensureAuth(4000);
@@ -10654,6 +11417,13 @@
         Views.render('login');
       }
     }
+
+    // 【v3.3.6】この画面を開いてから何か入力・選択したら「入力の途中」の印を付ける（リアルタイム受信で描き直さないため）
+    ['input', 'change'].forEach(function(evName) {
+      document.addEventListener(evName, function(e) {
+        try { if (e.target && e.target.closest && e.target.closest('#app')) App._dirtyForm = true; } catch (_) {}
+      }, true);
+    });
 
     // 起動
     showAccessAuth();
